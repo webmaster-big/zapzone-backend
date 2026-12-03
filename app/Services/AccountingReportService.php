@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Services\Accounting\PaymentKindLedger;
 use App\Support\VenueCategory;
 use App\Support\SchemaSupport;
 
@@ -24,7 +25,7 @@ class AccountingReportService
 
     private ?array $feeChargeTypesByName = null;
 
-    public function buildReportData(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
+    public function buildReportData(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = [], ?array $records = null, ?array $ledger = null): array
     {
         $partiesData = $this->getPartiesData($locationIds, $startDate, $endDate, $viewMode, $filters);
         $attractionsData = $this->getAttractionsData($locationIds, $startDate, $endDate, $viewMode, $filters);
@@ -45,12 +46,451 @@ class AccountingReportService
         $summary = $this->calculateOverallSummary($summaryCategories);
         $summary['discount_by_source'] = $this->getDiscountBySource($locationIds, $startDate, $endDate, $viewMode, $filters);
 
+        $records ??= $this->windowRecords($locationIds, $startDate, $endDate, $viewMode, $filters);
+        $ledger ??= $this->paymentLedger($records);
+        $summary = array_merge($summary, $ledger['summary']);
+
         return [
             'summary' => $summary,
             'categories' => $categories,
+            'category_cards' => $this->categoryCards($locationIds, $records, $ledger, $filters),
             'note' => 'Add-ons are shown for visibility but their revenue is already included in Parties/Attractions/Events totals.',
         ];
     }
+
+    public function windowRecords(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
+    {
+        $records = [];
+        $orderColumn = fn (string $table) => SchemaSupport::hasColumn($table, 'ticket_order_id') ? "{$table}.ticket_order_id" : DB::raw('NULL as ticket_order_id');
+        $referenceColumn = fn (string $table) => SchemaSupport::hasColumn($table, 'reference_number') ? "{$table}.reference_number" : DB::raw('NULL as reference_number');
+
+        $bookings = $this->partiesQuery($locationIds, $startDate, $endDate, $viewMode, $filters)->select(
+            'bookings.id',
+            'bookings.reference_number',
+            'bookings.booking_date as visit_date',
+            'bookings.created_at',
+            DB::raw($this->bookingCategorySql() . ' as sub_category'),
+            DB::raw("COALESCE(packages.name, 'Custom Package') as item_name"),
+            'bookings.total_amount',
+            'bookings.amount_paid',
+            'bookings.discount_amount',
+            'bookings.applied_fees',
+            'bookings.payment_method'
+        )->get();
+
+        foreach ($bookings as $row) {
+            $records[] = $this->windowRecord(Payment::TYPE_BOOKING, $row, 1, null, $viewMode);
+        }
+
+        $attractionPurchases = $this->attractionsQuery($locationIds, $startDate, $endDate, $viewMode, $filters)->select(
+            'attraction_purchases.id',
+            $referenceColumn('attraction_purchases'),
+            DB::raw('DATE(COALESCE(attraction_purchases.scheduled_date, attraction_purchases.purchase_date)) as visit_date'),
+            'attraction_purchases.created_at',
+            'attractions.category as sub_category',
+            'attractions.name as item_name',
+            'attraction_purchases.quantity',
+            'attraction_purchases.total_amount',
+            'attraction_purchases.amount_paid',
+            'attraction_purchases.discount_amount',
+            'attraction_purchases.applied_fees',
+            'attraction_purchases.payment_method',
+            $orderColumn('attraction_purchases')
+        )->get();
+
+        foreach ($attractionPurchases as $row) {
+            $records[] = $this->windowRecord(Payment::TYPE_ATTRACTION_PURCHASE, $row, (int) ($row->quantity ?? 1), null, $viewMode);
+        }
+
+        $eventPurchases = $this->eventsQuery($locationIds, $startDate, $endDate, $viewMode, $filters)->select(
+            'event_purchases.id',
+            $referenceColumn('event_purchases'),
+            'event_purchases.purchase_date as visit_date',
+            'event_purchases.created_at',
+            'events.name as item_name',
+            'event_purchases.quantity',
+            'event_purchases.total_amount',
+            'event_purchases.amount_paid',
+            'event_purchases.discount_amount',
+            'event_purchases.applied_fees',
+            'event_purchases.payment_method',
+            $orderColumn('event_purchases')
+        )->get();
+
+        foreach ($eventPurchases as $row) {
+            $records[] = $this->windowRecord(Payment::TYPE_EVENT_PURCHASE, $row, (int) ($row->quantity ?? 1), self::CATEGORY_EVENTS, $viewMode);
+        }
+
+        return $records;
+    }
+
+    private function windowRecord(string $payableType, object $row, int $quantity, ?string $category, string $viewMode): array
+    {
+        $tax = 0.0;
+        $fees = 0.0;
+
+        foreach ($this->ensureArray($row->applied_fees) as $fee) {
+            $value = (float) ($fee['fee_amount'] ?? 0);
+
+            if ($this->isTaxCharge(is_array($fee) ? $fee : [])) {
+                $tax += $value;
+            } else {
+                $fees += $value;
+            }
+        }
+
+        $date = $viewMode === 'booked_on'
+            ? ($row->created_at ? Carbon::parse($row->created_at, DateRange::storageTimezone())->setTimezone(DateRange::businessTimezone())->toDateString() : null)
+            : ($row->visit_date ? Carbon::parse($row->visit_date)->toDateString() : null);
+
+        return [
+            'payable_type' => $payableType,
+            'id' => (int) $row->id,
+            'reference' => $row->reference_number ?? null,
+            'name' => (string) ($row->item_name ?? ''),
+            'category' => $category ?? (VenueCategory::normalize($row->sub_category ?? null) ?: 'Uncategorized'),
+            'date' => $date,
+            'quantity' => $quantity,
+            'total' => (float) ($row->total_amount ?? 0),
+            'amount_paid' => (float) ($row->amount_paid ?? 0),
+            'discount' => (float) ($row->discount_amount ?? 0),
+            'tax' => round($tax, 2),
+            'customer_fees' => round($fees, 2),
+            'payment_method' => $row->payment_method ?? null,
+            'ticket_order_id' => ! empty($row->ticket_order_id) ? (int) $row->ticket_order_id : null,
+        ];
+    }
+
+    public function paymentLedger(array $records): array
+    {
+        $payments = app(PaymentKindLedger::class)->build($records);
+        $inReport = [];
+
+        foreach ($records as $record) {
+            $inReport[PaymentKindLedger::recordKey($record['payable_type'], $record['id'])] = true;
+        }
+
+        $kinds = [PaymentKindLedger::DEPOSIT => 0, PaymentKindLedger::FULL => 0, PaymentKindLedger::BALANCE => 0];
+        $recordFees = [];
+        $recordNet = [];
+        $recordPayments = [];
+        $counted = [];
+
+        foreach ($payments as $payment) {
+            foreach ($payment['shares'] as $key => $share) {
+                if (! isset($inReport[$key])) {
+                    continue;
+                }
+
+                $net = ($share['amount'] ?? 0) - ($share['reversed'] ?? 0);
+                $kinds[$payment['kind']] += $net;
+                $recordNet[$key] = ($recordNet[$key] ?? 0) + $net;
+                $recordFees[$key] = ($recordFees[$key] ?? 0) + ($share['fee'] ?? 0) - ($share['reversed_fee'] ?? 0);
+                $recordPayments[$key][$payment['id']] = true;
+                $counted[$payment['id']] = true;
+            }
+        }
+
+        $paidCents = 0;
+
+        foreach ($records as $record) {
+            $paidCents += (int) round($record['amount_paid'] * 100);
+        }
+
+        $feeCents = array_sum($recordFees);
+        $kindCents = array_sum($kinds);
+
+        return [
+            'payments' => $payments,
+            'record_fees' => $recordFees,
+            'record_net' => $recordNet,
+            'record_payments' => $recordPayments,
+            'summary' => [
+                'collected' => ($paidCents + $feeCents) / 100,
+                'booking_fee' => $feeCents / 100,
+                'deposits' => $kinds[PaymentKindLedger::DEPOSIT] / 100,
+                'full_payments' => $kinds[PaymentKindLedger::FULL] / 100,
+                'balance_payments' => $kinds[PaymentKindLedger::BALANCE] / 100,
+                'unlinked_paid' => ($paidCents - $kindCents) / 100,
+                'payment_count' => count($counted),
+            ],
+        ];
+    }
+
+    private function categoryCards(array $locationIds, array $records, array $ledger, array $filters): array
+    {
+        $cards = [];
+
+        foreach ($records as $record) {
+            $key = PaymentKindLedger::recordKey($record['payable_type'], $record['id']);
+            $name = $record['category'];
+            $cards[$name] ??= ['collected' => 0, 'booking_fee' => 0, 'records' => 0, 'payments' => []];
+            $fee = $ledger['record_fees'][$key] ?? 0;
+            $cards[$name]['collected'] += (int) round($record['amount_paid'] * 100) + $fee;
+            $cards[$name]['booking_fee'] += $fee;
+            $cards[$name]['records']++;
+            $cards[$name]['payments'] += $ledger['record_payments'][$key] ?? [];
+        }
+
+        $names = array_keys($cards);
+
+        if (empty($filters['category_filter'])) {
+            $names = array_merge($names, $this->configuredCategories($locationIds));
+        }
+
+        $names = array_values(array_unique($names));
+        usort($names, fn ($a, $b) => [$a === 'Uncategorized', mb_strtolower($a)] <=> [$b === 'Uncategorized', mb_strtolower($b)]);
+
+        return array_map(fn (string $name) => [
+            'key' => 'category:' . $name,
+            'name' => $name,
+            'collected' => ($cards[$name]['collected'] ?? 0) / 100,
+            'booking_fee' => ($cards[$name]['booking_fee'] ?? 0) / 100,
+            'records' => $cards[$name]['records'] ?? 0,
+            'payment_count' => count($cards[$name]['payments'] ?? []),
+        ], $names);
+    }
+
+    private function configuredCategories(array $locationIds): array
+    {
+        $names = DB::table('packages')
+            ->whereIn('location_id', $locationIds)
+            ->where('is_active', true)
+            ->when(SchemaSupport::hasColumn('packages', 'deleted_at'), fn ($q) => $q->whereNull('deleted_at'))
+            ->selectRaw('DISTINCT ' . $this->escapeRoomCategorySql("COALESCE(NULLIF(packages.display_label, ''), packages.category)") . ' as name')
+            ->pluck('name')
+            ->all();
+
+        $names = array_merge($names, DB::table('attractions')
+            ->whereIn('location_id', $locationIds)
+            ->where('is_active', true)
+            ->when(SchemaSupport::hasColumn('attractions', 'deleted_at'), fn ($q) => $q->whereNull('deleted_at'))
+            ->distinct()
+            ->pluck('category')
+            ->all());
+
+        if (SchemaSupport::hasTable('events') && DB::table('events')->whereIn('location_id', $locationIds)->where('is_active', true)->whereNull('deleted_at')->exists()) {
+            $names[] = self::CATEGORY_EVENTS;
+        }
+
+        return array_values(array_unique(array_filter(array_map(fn ($name) => VenueCategory::normalize((string) $name), $names))));
+    }
+
+    private const RAGE_ROOM_SPELLINGS = ['rage room', 'rage rooms', 'rageroom', 'ragerooms', 'rage-room', 'rage-rooms', 'smash room', 'smash rooms', 'smashroom', 'smashrooms', 'smash-room', 'smash-rooms'];
+
+    private function bookingCategorySql(): string
+    {
+        return $this->escapeRoomCategorySql(
+            "COALESCE(NULLIF(packages.display_label, ''), packages.category, bookings.custom_package_category)"
+        );
+    }
+
+    private function escapeRoomCategorySql(string $namedExpression): string
+    {
+        if (! SchemaSupport::hasColumn('packages', 'is_escape_room')) {
+            return $namedExpression;
+        }
+
+        $pdo = DB::getPdo();
+        $escapeRoom = $pdo->quote((string) config('venue_categories.canonical.escape_room', 'Escape Room'));
+        $rage = implode(', ', array_map(fn (string $spelling) => $pdo->quote($spelling), self::RAGE_ROOM_SPELLINGS));
+
+        return "CASE WHEN packages.is_escape_room = 1 AND LOWER(TRIM(COALESCE(packages.category, ''))) NOT IN ({$rage}) AND LOWER(TRIM(COALESCE(packages.display_label, ''))) NOT IN ({$rage}) THEN {$escapeRoom} ELSE {$namedExpression} END";
+    }
+
+    private function excludesEvents(array $filters): bool
+    {
+        return ! empty($filters['category_filter'])
+            && ! in_array(mb_strtolower(self::CATEGORY_EVENTS), VenueCategory::matchValues($filters['category_filter']), true);
+    }
+
+    public function cardDetail(string $card, array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
+    {
+        $records = $this->windowRecords($locationIds, $startDate, $endDate, $viewMode, $filters);
+        $ledger = $this->paymentLedger($records);
+        $category = str_starts_with($card, 'category:') ? substr($card, 9) : null;
+
+        $selected = $category === null ? $records : array_values(array_filter($records, fn ($record) => $record['category'] === $category));
+        $selectedKeys = [];
+        $recordsByKey = [];
+
+        foreach ($selected as $record) {
+            $key = PaymentKindLedger::recordKey($record['payable_type'], $record['id']);
+            $selectedKeys[$key] = true;
+            $recordsByKey[$key] = $record;
+        }
+
+        $accepts = match ($card) {
+            'deposits' => fn (array $payment) => $payment['kind'] === PaymentKindLedger::DEPOSIT,
+            'booking_fee' => fn (array $payment) => $payment['fee_cents'] > 0,
+            'collected_via_gateway', 'collected_via_gateway_net' => fn (array $payment) => $payment['method'] === 'authorize.net',
+            default => fn (array $payment) => true,
+        };
+        $gatewayCard = in_array($card, ['collected_via_gateway', 'collected_via_gateway_net'], true);
+
+        $payments = [];
+        $touched = [];
+        $gatewayBase = [];
+        $totals = ['deposits' => 0, 'full_payments' => 0, 'balance_payments' => 0, 'fee' => 0, 'reversed_fee' => 0, 'reversals' => 0];
+        $orderIds = array_values(array_unique(array_map(
+            fn (array $payment) => $payment['payable_id'],
+            array_filter($ledger['payments'], fn (array $payment) => $payment['payable_type'] === Payment::TYPE_TICKET_ORDER)
+        )));
+        $orderReferences = $orderIds === [] ? [] : DB::table('ticket_orders')->whereIn('id', $orderIds)->pluck('reference_number', 'id')->all();
+        $kindTotal = [PaymentKindLedger::DEPOSIT => 'deposits', PaymentKindLedger::FULL => 'full_payments', PaymentKindLedger::BALANCE => 'balance_payments'];
+
+        foreach ($ledger['payments'] as $payment) {
+            if (! $accepts($payment)) {
+                continue;
+            }
+
+            $shares = array_intersect_key($payment['shares'], $selectedKeys);
+
+            if ($gatewayCard) {
+                $shares = array_filter($shares, fn ($share, $key) => ($recordsByKey[$key]['payment_method'] ?? null) !== 'in-store', ARRAY_FILTER_USE_BOTH);
+            }
+
+            if ($shares === []) {
+                continue;
+            }
+
+            $amount = array_sum(array_column($shares, 'amount'));
+            $fee = array_sum(array_column($shares, 'fee'));
+            $reversed = array_sum(array_column($shares, 'reversed'));
+            $reversedFee = array_sum(array_column($shares, 'reversed_fee'));
+
+            $totals[$kindTotal[$payment['kind']]] += $amount - $reversed;
+            $totals['fee'] += $fee;
+            $totals['reversed_fee'] += $reversedFee;
+            $totals['reversals'] += $reversed + $reversedFee;
+            $touched += array_fill_keys(array_keys($shares), true);
+
+            if ($card === 'collected_via_gateway_net') {
+                foreach ($shares as $key => $share) {
+                    $gatewayBase[$key] = ($gatewayBase[$key] ?? 0) + $share['amount'] - $share['reversed'];
+                }
+            }
+
+            $categories = array_values(array_unique(array_map(fn ($key) => $recordsByKey[$key]['category'] ?? null, array_keys($shares))));
+
+            $payments[] = [
+                'id' => $payment['id'],
+                'payable_type' => $payment['payable_type'],
+                'payable_id' => $payment['payable_id'],
+                'reference' => $payment['payable_type'] === Payment::TYPE_TICKET_ORDER
+                    ? ($orderReferences[$payment['payable_id']] ?? null)
+                    : ($recordsByKey[array_key_first($shares)]['reference'] ?? null),
+                'category' => count($categories) === 1 ? $categories[0] : null,
+                'kind' => $payment['kind'],
+                'paid_at' => $payment['paid_at'],
+                'method' => $payment['method'],
+                'channel' => $payment['channel'],
+                'status' => $payment['status'],
+                'amount' => $payment['amount_cents'] / 100,
+                'booking_fee' => $payment['fee_cents'] / 100,
+                'in_report_amount' => $amount / 100,
+                'in_report_fee' => $fee / 100,
+                'card_label' => $payment['card_label'],
+                'transaction_id' => $payment['transaction_id'],
+                'reversals' => array_map(fn (array $reversal) => [
+                    'id' => $reversal['id'],
+                    'kind' => $reversal['kind'],
+                    'at' => $reversal['at'],
+                    'amount' => $reversal['amount_cents'] / 100,
+                    'booking_fee' => $reversal['fee_cents'] / 100,
+                ], $payment['reversals']),
+            ];
+        }
+
+        $paymentScoped = in_array($card, ['deposits', 'booking_fee', 'collected_via_gateway', 'collected_via_gateway_net'], true);
+        $detailRecords = $paymentScoped ? array_values(array_filter($selected, fn ($record) => isset($touched[PaymentKindLedger::recordKey($record['payable_type'], $record['id'])]))) : $selected;
+
+        $paidCents = 0;
+        $recordFeeCents = 0;
+        $recordNetCents = 0;
+        $rows = [];
+
+        foreach ($detailRecords as $record) {
+            $key = PaymentKindLedger::recordKey($record['payable_type'], $record['id']);
+            $fee = $ledger['record_fees'][$key] ?? 0;
+            $paid = (int) round($record['amount_paid'] * 100);
+            $paidCents += $paid;
+            $recordFeeCents += $fee;
+            $recordNetCents += $ledger['record_net'][$key] ?? 0;
+
+            $rows[] = [
+                'payable_type' => $record['payable_type'],
+                'id' => $record['id'],
+                'reference' => $record['reference'],
+                'name' => $record['name'],
+                'category' => $record['category'],
+                'date' => $record['date'],
+                'quantity' => $record['quantity'],
+                'total_billed' => $record['total'],
+                'discount' => $record['discount'],
+                'tax' => $record['tax'],
+                'customer_fees' => $record['customer_fees'],
+                'amount_paid' => $record['amount_paid'],
+                'booking_fee' => $fee / 100,
+                'collected' => ($paid + $fee) / 100,
+                'balance' => round($record['total'] - $record['amount_paid'], 2),
+            ];
+        }
+
+        $gatewayDeductionCents = 0.0;
+
+        if ($card === 'collected_via_gateway_net') {
+            foreach ($detailRecords as $record) {
+                $base = ($gatewayBase[PaymentKindLedger::recordKey($record['payable_type'], $record['id'])] ?? 0) / 100;
+                $paid = (float) $record['amount_paid'];
+
+                if ($base > 0 && $paid > 0) {
+                    $gatewayDeductionCents += ((float) $record['customer_fees'] + (float) $record['tax']) * min($base / $paid, 1.0) * 100;
+                }
+            }
+        }
+
+        if ($category !== null) {
+            $value = (float) (collect($this->categoryCards($locationIds, $records, $ledger, $filters))->firstWhere('key', $card)['collected'] ?? 0);
+        } elseif (array_key_exists($card, $ledger['summary'])) {
+            $value = (float) $ledger['summary'][$card];
+        } else {
+            $summary = $this->buildReportData($locationIds, $startDate, $endDate, $viewMode, array_merge($filters, ['include_addons_breakdown' => false]), $records, $ledger)['summary'];
+            $value = (float) ($summary[$card] ?? 0);
+        }
+        $labels = [
+            'quantity_sold' => 'Qty Sold',
+            'discount_amount' => 'Discounts',
+            'tax_amount' => 'Tax Charged',
+            'total_billed' => 'Total Billed',
+            'collected' => 'Collected',
+            'booking_fee' => 'Booking Fee',
+            'deposits' => 'Deposits',
+            'collected_via_gateway' => 'Authorize Payment',
+            'collected_via_gateway_net' => 'Gateway Net',
+        ];
+
+        return [
+            'card' => $card,
+            'label' => $category ?? ($labels[$card] ?? $card),
+            'value' => $value,
+            'totals' => [
+                'payment_count' => count($payments),
+                'deposits' => $totals['deposits'] / 100,
+                'full_payments' => $totals['full_payments'] / 100,
+                'balance_payments' => $totals['balance_payments'] / 100,
+                'booking_fee' => ($totals['fee'] - $totals['reversed_fee']) / 100,
+                'booking_fee_charged' => $totals['fee'] / 100,
+                'booking_fee_refunded' => $totals['reversed_fee'] / 100,
+                'reversals' => $totals['reversals'] / 100,
+                'collected' => ($paidCents + $recordFeeCents) / 100,
+                'unlinked_paid' => ($paidCents - $recordNetCents) / 100,
+            ] + ($card === 'collected_via_gateway_net' ? ['gateway_deductions' => round($gatewayDeductionCents) / 100] : []),
+            'payments' => $payments,
+            'records' => $rows,
+        ];
+    }
+
 
     private function getDiscountBySource(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
     {
@@ -72,7 +512,7 @@ class AccountingReportService
             )
             ->when($paymentStatus, fn($q) => $q->where('bookings.payment_status', $paymentStatus))
             ->when($wantedCategories, fn($q) => $q->whereRaw(
-                "LOWER(COALESCE(NULLIF(packages.display_label, ''), packages.category, bookings.custom_package_category)) IN (" . implode(',', array_fill(0, count($wantedCategories), '?')) . ')',
+                'LOWER(' . $this->bookingCategorySql() . ') IN (' . implode(',', array_fill(0, count($wantedCategories), '?')) . ')',
                 $wantedCategories
             ))
             ->select('bookings.discount_amount', 'bookings.applied_discounts')
@@ -104,6 +544,7 @@ class AccountingReportService
                 fn($q) => $q->whereDate('purchase_date', '>=', $startDate->toDateString())->whereDate('purchase_date', '<=', $endDate->toDateString())
             )
             ->when($paymentStatus, fn($q) => $q->where('payment_status', $paymentStatus))
+            ->when($this->excludesEvents($filters), fn($q) => $q->whereRaw('1 = 0'))
             ->select('discount_amount', 'applied_discounts')
             ->get();
         $this->accumulateDiscountSources($eventPurchases, $totals);
@@ -337,7 +778,7 @@ class AccountingReportService
         return '<tr><td colspan="4" style="padding: 14px 16px; text-align: center; color: #9ca3af; font-size: 13px;">No sales recorded for this day.</td></tr>';
     }
 
-    private function getPartiesData(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
+    private function partiesQuery(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = [])
     {
         $query = DB::table('bookings')
             ->leftJoin('packages', 'bookings.package_id', '=', 'packages.id')
@@ -361,12 +802,17 @@ class AccountingReportService
         if (!empty($filters['category_filter'])) {
             $wanted = VenueCategory::matchValues($filters['category_filter']);
             $placeholders = implode(',', array_fill(0, count($wanted), '?'));
-            $query->whereRaw("LOWER(COALESCE(NULLIF(packages.display_label, ''), packages.category, bookings.custom_package_category)) IN ({$placeholders})", $wanted);
+            $query->whereRaw('LOWER(' . $this->bookingCategorySql() . ") IN ({$placeholders})", $wanted);
         }
 
-        $bookings = $query->select(
+        return $query;
+    }
+
+    private function getPartiesData(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
+    {
+        $bookings = $this->partiesQuery($locationIds, $startDate, $endDate, $viewMode, $filters)->select(
             'bookings.id',
-            DB::raw("COALESCE(NULLIF(packages.display_label, ''), packages.category, bookings.custom_package_category) as sub_category"),
+            DB::raw($this->bookingCategorySql() . ' as sub_category'),
             DB::raw("COALESCE(packages.name, 'Custom Package') as package_name"),
             'bookings.total_amount',
             'bookings.amount_paid',
@@ -376,7 +822,7 @@ class AccountingReportService
         )->get();
 
         $bookingIds = $bookings->pluck('id')->all();
-        $gatewayAmounts = $this->getGatewayAmounts($bookingIds, Payment::TYPE_BOOKING);
+        ['amount' => $gatewayAmounts, 'booking_fee' => $gatewayFees] = $this->getGatewayAmounts($bookingIds, Payment::TYPE_BOOKING);
 
         $grouped = [];
         foreach ($bookings as $booking) {
@@ -393,14 +839,15 @@ class AccountingReportService
 
             $totals = &$grouped[$key]['totals'];
             $gatewayAmount = ($booking->payment_method === 'in-store') ? 0 : ($gatewayAmounts[$booking->id] ?? 0);
-            $this->accumulateRecordTotals($totals, $booking, $gatewayAmount);
+            $gatewayFee = ($booking->payment_method === 'in-store') ? 0 : ($gatewayFees[$booking->id] ?? 0);
+            $this->accumulateRecordTotals($totals, $booking, $gatewayAmount, $gatewayFee);
             unset($totals);
         }
 
         return $this->buildCategoryResult(self::CATEGORY_PARTIES, $grouped);
     }
 
-    private function getAttractionsData(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
+    private function attractionsQuery(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = [])
     {
         $query = DB::table('attraction_purchases')
             ->join('attractions', 'attraction_purchases.attraction_id', '=', 'attractions.id')
@@ -425,7 +872,12 @@ class AccountingReportService
             );
         }
 
-        $purchases = $query->select(
+        return $query;
+    }
+
+    private function getAttractionsData(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
+    {
+        $purchases = $this->attractionsQuery($locationIds, $startDate, $endDate, $viewMode, $filters)->select(
             'attraction_purchases.id',
             'attractions.category as sub_category',
             'attractions.name as attraction_name',
@@ -438,7 +890,7 @@ class AccountingReportService
         )->get();
 
         $purchaseIds = $purchases->pluck('id')->all();
-        $gatewayAmounts = $this->getGatewayAmounts($purchaseIds, Payment::TYPE_ATTRACTION_PURCHASE);
+        ['amount' => $gatewayAmounts, 'booking_fee' => $gatewayFees] = $this->getGatewayAmounts($purchaseIds, Payment::TYPE_ATTRACTION_PURCHASE);
 
         $grouped = [];
         foreach ($purchases as $purchase) {
@@ -455,14 +907,15 @@ class AccountingReportService
 
             $totals = &$grouped[$key]['totals'];
             $gatewayAmount = ($purchase->payment_method === 'in-store') ? 0 : ($gatewayAmounts[$purchase->id] ?? 0);
-            $this->accumulateRecordTotals($totals, $purchase, $gatewayAmount);
+            $gatewayFee = ($purchase->payment_method === 'in-store') ? 0 : ($gatewayFees[$purchase->id] ?? 0);
+            $this->accumulateRecordTotals($totals, $purchase, $gatewayAmount, $gatewayFee);
             unset($totals);
         }
 
         return $this->buildCategoryResult(self::CATEGORY_ATTRACTIONS, $grouped);
     }
 
-    private function getEventsData(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
+    private function eventsQuery(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = [])
     {
         $query = DB::table('event_purchases')
             ->join('events', 'event_purchases.event_id', '=', 'events.id')
@@ -482,7 +935,16 @@ class AccountingReportService
             $query->where('event_purchases.payment_status', $filters['payment_status']);
         }
 
-        $purchases = $query->select(
+        if ($this->excludesEvents($filters)) {
+            $query->whereRaw('1 = 0');
+        }
+
+        return $query;
+    }
+
+    private function getEventsData(array $locationIds, Carbon $startDate, Carbon $endDate, string $viewMode, array $filters = []): array
+    {
+        $purchases = $this->eventsQuery($locationIds, $startDate, $endDate, $viewMode, $filters)->select(
             'event_purchases.id',
             'events.name as event_name',
             'event_purchases.quantity',
@@ -494,7 +956,7 @@ class AccountingReportService
         )->get();
 
         $purchaseIds = $purchases->pluck('id')->all();
-        $gatewayAmounts = $this->getGatewayAmounts($purchaseIds, Payment::TYPE_EVENT_PURCHASE);
+        ['amount' => $gatewayAmounts, 'booking_fee' => $gatewayFees] = $this->getGatewayAmounts($purchaseIds, Payment::TYPE_EVENT_PURCHASE);
 
         $grouped = [];
         foreach ($purchases as $purchase) {
@@ -510,7 +972,8 @@ class AccountingReportService
 
             $totals = &$grouped[$eventName]['totals'];
             $gatewayAmount = ($purchase->payment_method === 'in-store') ? 0 : ($gatewayAmounts[$purchase->id] ?? 0);
-            $this->accumulateRecordTotals($totals, $purchase, $gatewayAmount);
+            $gatewayFee = ($purchase->payment_method === 'in-store') ? 0 : ($gatewayFees[$purchase->id] ?? 0);
+            $this->accumulateRecordTotals($totals, $purchase, $gatewayAmount, $gatewayFee);
             unset($totals);
         }
 
@@ -749,7 +1212,7 @@ class AccountingReportService
         ];
     }
 
-    private function accumulateRecordTotals(array &$totals, object $record, float $gatewayAmount): void
+    private function accumulateRecordTotals(array &$totals, object $record, float $gatewayAmount, float $gatewayFee = 0.0): void
     {
         $quantity = (int) ($record->quantity ?? 1);
         $totalAmount = (float) ($record->total_amount ?? 0);
@@ -777,7 +1240,7 @@ class AccountingReportService
         $totals['total_billed'] += $totalAmount;
         $totals['grand_total'] += $amountPaid;
         $totals['balance_due'] += ($totalAmount - $amountPaid);
-        $totals['collected_via_gateway'] += $gatewayAmount;
+        $totals['collected_via_gateway'] += $gatewayAmount + $gatewayFee;
 
         if ($gatewayAmount > 0 && $amountPaid > 0) {
             $ratio = min($gatewayAmount / $amountPaid, 1.0);
@@ -787,22 +1250,28 @@ class AccountingReportService
 
     private function getGatewayAmounts(array $payableIds, string $payableType): array
     {
+        $result = ['amount' => [], 'booking_fee' => []];
+
         if (empty($payableIds)) {
-            return [];
+            return $result;
         }
 
-        $amounts = array_map(fn (int $cents) => $cents / 100, $this->gatewayNetCents($payableType, $payableIds));
-
-        foreach ($this->getOrderGatewayAmounts($payableIds, $payableType) as $payableId => $amount) {
-            $amounts[$payableId] = round(($amounts[$payableId] ?? 0) + $amount, 2);
+        foreach ($this->gatewayNetCents($payableType, $payableIds) as $part => $cents) {
+            $result[$part] = array_map(fn (int $value) => $value / 100, $cents);
         }
 
-        return $amounts;
+        foreach ($this->getOrderGatewayAmounts($payableIds, $payableType) as $part => $amounts) {
+            foreach ($amounts as $payableId => $amount) {
+                $result[$part][$payableId] = round(($result[$part][$payableId] ?? 0) + $amount, 2);
+            }
+        }
+
+        return $result;
     }
 
     private function gatewayNetCents(string $payableType, array $payableIds): array
     {
-        $net = [];
+        $net = ['amount' => [], 'booking_fee' => []];
 
         DB::table('payments')
             ->where('payable_type', $payableType)
@@ -810,7 +1279,11 @@ class AccountingReportService
             ->where('method', 'authorize.net')
             ->whereIn('status', ['completed', 'refunded'])
             ->whereNull('deleted_at')
-            ->get(['payable_id', 'status', 'amount', 'transaction_id', 'reverses_payment_id', DB::raw("LEFT(COALESCE(notes, ''), 24) as notes_head")])
+            ->get([
+                'payable_id', 'status', 'amount', 'transaction_id', 'reverses_payment_id',
+                SchemaSupport::hasColumn('payments', 'booking_fee') ? 'booking_fee' : DB::raw('0 as booking_fee'),
+                DB::raw("LEFT(COALESCE(notes, ''), 24) as notes_head"),
+            ])
             ->each(function ($row) use (&$net) {
                 $refundRow = $row->status === 'refunded'
                     && ($row->reverses_payment_id || str_starts_with((string) $row->notes_head, 'Refund from Payment #'));
@@ -819,8 +1292,12 @@ class AccountingReportService
                     return;
                 }
 
-                $cents = (int) round(((float) $row->amount) * 100);
-                $net[$row->payable_id] = ($net[$row->payable_id] ?? 0) + ($row->status === 'refunded' ? -$cents : $cents);
+                $sign = $row->status === 'refunded' ? -1 : 1;
+
+                foreach (['amount', 'booking_fee'] as $part) {
+                    $cents = (int) round(((float) $row->{$part}) * 100);
+                    $net[$part][$row->payable_id] = ($net[$part][$row->payable_id] ?? 0) + $sign * $cents;
+                }
             });
 
         return $net;
@@ -828,6 +1305,7 @@ class AccountingReportService
 
     private function getOrderGatewayAmounts(array $payableIds, string $payableType): array
     {
+        $amounts = ['amount' => [], 'booking_fee' => []];
         $table = match ($payableType) {
             Payment::TYPE_ATTRACTION_PURCHASE => 'attraction_purchases',
             Payment::TYPE_EVENT_PURCHASE => 'event_purchases',
@@ -835,7 +1313,7 @@ class AccountingReportService
         };
 
         if ($table === null || !Schema::hasColumn($table, 'ticket_order_id')) {
-            return [];
+            return $amounts;
         }
 
         $orderIds = DB::table($table)
@@ -846,13 +1324,13 @@ class AccountingReportService
             ->all();
 
         if ($orderIds === []) {
-            return [];
+            return $amounts;
         }
 
         $orderCents = $this->gatewayNetCents(Payment::TYPE_TICKET_ORDER, $orderIds);
-        $amounts = [];
+        $orderIdsWithMoney = array_unique(array_merge(array_keys($orderCents['amount']), array_keys($orderCents['booking_fee'])));
 
-        if ($orderCents === []) {
+        if ($orderIdsWithMoney === []) {
             return $amounts;
         }
 
@@ -865,7 +1343,7 @@ class AccountingReportService
             }
 
             DB::table($lineTable)
-                ->whereIn('ticket_order_id', array_keys($orderCents))
+                ->whereIn('ticket_order_id', $orderIdsWithMoney)
                 ->whereNull('deleted_at')
                 ->orderBy('id')
                 ->get(['id', 'ticket_order_id', 'total_amount'])
@@ -874,12 +1352,14 @@ class AccountingReportService
                 });
         }
 
-        foreach ($orderCents as $orderId => $cents) {
-            foreach (DailyReceiptsService::allocateCents((int) $cents, $linesByOrder[(int) $orderId] ?? []) as $key => $share) {
-                [$lineType, $lineId] = explode(':', $key);
+        foreach ($orderCents as $part => $byOrder) {
+            foreach ($byOrder as $orderId => $cents) {
+                foreach (DailyReceiptsService::allocateCents((int) $cents, $linesByOrder[(int) $orderId] ?? []) as $key => $share) {
+                    [$lineType, $lineId] = explode(':', $key);
 
-                if ($lineType === $payableType && isset($wanted[(int) $lineId])) {
-                    $amounts[(int) $lineId] = $share / 100;
+                    if ($lineType === $payableType && isset($wanted[(int) $lineId])) {
+                        $amounts[$part][(int) $lineId] = $share / 100;
+                    }
                 }
             }
         }

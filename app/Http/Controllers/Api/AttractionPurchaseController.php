@@ -43,7 +43,7 @@ class AttractionPurchaseController extends Controller
     public function index(Request $request): JsonResponse
     {
         try {
-            $query = AttractionPurchase::with(['attraction', 'customer', 'createdBy', 'addOns', 'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at']);
+            $query = AttractionPurchase::with(['attraction', 'customer', 'createdBy', 'addOns', 'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at')]);
 
             $authUser = $this->resolveAuthUser($request);
             if ($authUser && in_array($authUser->role, ['location_manager', 'attendant'], true) && $authUser->location_id) {
@@ -190,7 +190,7 @@ class AttractionPurchaseController extends Controller
                 'attraction.location:id,name',
                 'customer:id,first_name,last_name,email,phone',
                 'addOns:id,name',
-                'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at',
+                'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at'),
             ]);
 
         if ($refusal = $this->limitListingToRequester($query, $request)) {
@@ -367,6 +367,7 @@ class AttractionPurchaseController extends Controller
                     ? 'This purchase was already saved. Check it in Purchases before taking payment again.'
                     : 'This purchase already went through, so your card was not charged again. Please check your email for your receipt.',
                 'data' => $earlierAttempt->load(['attraction', 'customer', 'createdBy', 'addOns']),
+                'booking_fee' => \App\Support\BookingFee::netForPayable(\App\Models\Payment::TYPE_ATTRACTION_PURCHASE, $earlierAttempt->id),
             ], 409);
         }
 
@@ -501,6 +502,18 @@ class AttractionPurchaseController extends Controller
             ]);
             if ($rejection) {
                 return response()->json(['success' => false, 'code' => 'PRICE_MISMATCH', 'message' => $rejection], 422);
+            }
+
+            $trustedFees = app(CheckoutTotalGuard::class)->trustedAppliedFees(
+                $validated['applied_fees'] ?? null,
+                $expectation['fees'] ?? [],
+                $checkoutActor,
+                ['fee_name', 'fee_amount', 'fee_application_type', 'fee_support_id'],
+                ['purchase_type' => 'attraction_purchase', 'attraction_id' => $attractionModel->id, 'location_id' => $attractionLocationId]
+            );
+
+            if ($trustedFees !== ($validated['applied_fees'] ?? null)) {
+                $validated['applied_fees'] = $trustedFees;
             }
         }
 

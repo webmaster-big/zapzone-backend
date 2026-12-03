@@ -17,6 +17,8 @@ class TicketOrderReceipt extends Mailable
 
     public ?string $qrCodeBase64;
 
+    public float $bookingFee;
+
     public function __construct(TicketOrder $order, ?string $qrCodeBase64 = null)
     {
         $order->loadMissing([
@@ -30,6 +32,7 @@ class TicketOrderReceipt extends Mailable
 
         $this->order = $order;
         $this->qrCodeBase64 = $qrCodeBase64;
+        $this->bookingFee = \App\Support\BookingFee::netForPayable(\App\Models\Payment::TYPE_TICKET_ORDER, $order->id);
 
         $this->lines = $order->lines()->map(function (array $line) {
             $model = $line['model'];
@@ -69,6 +72,7 @@ class TicketOrderReceipt extends Mailable
                 'order' => $this->order,
                 'lines' => $this->lines,
                 'qrCodeBase64' => $this->qrCodeBase64,
+                'bookingFee' => $this->bookingFee,
             ]);
 
         if ($this->qrCodeBase64) {

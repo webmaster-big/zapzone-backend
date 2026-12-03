@@ -1057,6 +1057,9 @@ class EmailNotificationController extends Controller
             'event_total' => '$60.00',
             'event_amount_paid' => '$60.00',
             'event_balance' => '$0.00',
+            'event_booking_fee' => '$0.00',
+            'event_paid_with_fee' => '$60.00',
+            'event_booking_fee_note' => '',
             'event_notes' => '',
             'event_created_at' => now()->format('F j, Y g:i A'),
         ];
@@ -1112,6 +1115,8 @@ class EmailNotificationController extends Controller
 
             $room = $booking->room;
             $pkg = $package ?? $booking->package;
+            $sampleFee = \App\Support\BookingFee::netForPayable(\App\Models\Payment::TYPE_BOOKING, $booking->id);
+            $samplePaid = round((float) ($booking->amount_paid ?? 0) + $sampleFee, 2);
 
             return [
                 'booking_id' => (string) $booking->id,
@@ -1123,6 +1128,9 @@ class EmailNotificationController extends Controller
                 'booking_total' => '$' . number_format($booking->total_amount ?? 0, 2),
                 'booking_amount_paid' => '$' . number_format($booking->amount_paid ?? 0, 2),
                 'booking_balance' => '$' . number_format(max(0, ($booking->total_amount ?? 0) - ($booking->amount_paid ?? 0)), 2),
+                'booking_fee' => '$' . number_format($sampleFee, 2),
+                'booking_paid_with_fee' => '$' . number_format($samplePaid, 2),
+                'booking_fee_note' => app(EmailNotificationService::class)->bookingFeeNote($sampleFee, $samplePaid, (float) ($booking->total_amount ?? 0)),
                 'booking_payment_status' => ucfirst($booking->payment_status ?? 'pending'),
                 'booking_payment_method' => ucfirst($booking->payment_method ?? 'cash'),
                 'booking_notes' => $booking->notes ?? '',
@@ -1154,6 +1162,9 @@ class EmailNotificationController extends Controller
             'booking_total' => '$150.00',
             'booking_amount_paid' => '$150.00',
             'booking_balance' => '$0.00',
+            'booking_fee' => '$0.00',
+            'booking_paid_with_fee' => '$150.00',
+            'booking_fee_note' => '',
             'booking_payment_status' => 'Paid',
             'booking_payment_method' => 'Credit Card',
             'booking_notes' => 'Birthday party',
@@ -1180,6 +1191,9 @@ class EmailNotificationController extends Controller
         if ($purchase) {
             $attr = $attraction ?? $purchase->attraction;
 
+            $sampleFee = \App\Support\BookingFee::netForPayable(\App\Models\Payment::TYPE_ATTRACTION_PURCHASE, $purchase->id);
+            $samplePaid = round((float) ($purchase->amount_paid ?? 0) + $sampleFee, 2);
+
             return [
                 'purchase_id' => (string) $purchase->id,
                 'purchase_reference' => $purchase->reference_number ?? 'AP-' . str_pad($purchase->id, 6, '0', STR_PAD_LEFT),
@@ -1193,6 +1207,9 @@ class EmailNotificationController extends Controller
                 'purchase_total' => '$' . number_format($purchase->total_amount ?? 0, 2),
                 'purchase_amount_paid' => '$' . number_format($purchase->amount_paid ?? 0, 2),
                 'purchase_balance' => '$' . number_format(max(0, ($purchase->total_amount ?? 0) - ($purchase->amount_paid ?? 0)), 2),
+                'purchase_booking_fee' => '$' . number_format($sampleFee, 2),
+                'purchase_paid_with_fee' => '$' . number_format($samplePaid, 2),
+                'purchase_booking_fee_note' => app(EmailNotificationService::class)->bookingFeeNote($sampleFee, $samplePaid, (float) ($purchase->total_amount ?? 0)),
                 'purchase_payment_method' => ucfirst($purchase->payment_method ?? 'cash'),
                 'purchase_notes' => $purchase->notes ?? '',
                 'purchase_created_at' => $purchase->created_at?->format('F j, Y g:i A') ?? now()->format('F j, Y g:i A'),
@@ -1218,6 +1235,9 @@ class EmailNotificationController extends Controller
             'purchase_total' => '$50.00',
             'purchase_amount_paid' => '$50.00',
             'purchase_balance' => '$0.00',
+            'purchase_booking_fee' => '$0.00',
+            'purchase_paid_with_fee' => '$50.00',
+            'purchase_booking_fee_note' => '',
             'purchase_payment_method' => 'Credit Card',
             'purchase_notes' => '',
             'purchase_created_at' => now()->format('F j, Y g:i A'),

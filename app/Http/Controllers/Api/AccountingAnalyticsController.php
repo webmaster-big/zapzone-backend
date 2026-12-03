@@ -5,6 +5,8 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ScopesByAuthUser;
 use App\Models\Location;
+use App\Models\UserPreference;
+use App\Support\SchemaSupport;
 use App\Services\AccountingReportService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -120,7 +122,7 @@ class AccountingAnalyticsController extends Controller
         $categoryFilter = $request->get('category_filter');
         $receiptsGroupBy = $request->get('receipts_group_by', 'location');
 
-        $cacheKey = 'dashboards:accounting:' . implode('-', $scope['ids']) . ':' . md5(json_encode([
+        $cacheKey = 'dashboards:accounting:v2:' . implode('-', $scope['ids']) . ':' . md5(json_encode([
             $request->start_date, $request->end_date, $request->compare_start_date, $request->compare_end_date,
             $viewMode, $paymentStatus, $includeAddonsBreakdown, $categoryFilter, $receiptsGroupBy,
         ]));
@@ -183,6 +185,95 @@ class AccountingAnalyticsController extends Controller
                 'error' => config('app.debug') ? $e->getMessage() : 'Server error',
             ], 500);
         }
+    }
+
+    public function getCardDetail(Request $request): JsonResponse
+    {
+        $request->validate([
+            'card' => ['required', 'string', 'max:160', 'regex:/^(quantity_sold|discount_amount|tax_amount|total_billed|collected|booking_fee|deposits|collected_via_gateway|collected_via_gateway_net|category:.+)$/'],
+            'location_id' => 'nullable',
+            'start_date' => 'required|date',
+            'end_date' => 'nullable|date|after_or_equal:start_date',
+            'view_mode' => ['nullable', Rule::in(['booked_on', 'booked_for'])],
+            'payment_status' => ['nullable', Rule::in(['paid', 'partial', 'pending', 'all'])],
+            'category_filter' => 'nullable|string|max:120',
+        ]);
+
+        $scope = $this->resolveReportScope($request);
+
+        if ($scope instanceof JsonResponse) {
+            return $scope;
+        }
+
+        $startDate = Carbon::parse($request->start_date)->startOfDay();
+        $endDate = $request->filled('end_date') ? Carbon::parse($request->end_date)->startOfDay() : $startDate->copy();
+        $viewMode = $request->get('view_mode', 'booked_for');
+        $filters = [
+            'payment_status' => $request->get('payment_status', 'all'),
+            'category_filter' => $request->get('category_filter'),
+        ];
+
+        try {
+            $detail = $this->reportService->cardDetail((string) $request->card, $scope['ids'], $startDate, $endDate, $viewMode, $filters);
+        } catch (\Exception $e) {
+            Log::error('Error building accounting card detail', [
+                'error' => $e->getMessage(),
+                'card' => $request->card,
+                'location_ids' => $scope['ids'],
+            ]);
+
+            return response()->json(['success' => false, 'message' => 'Failed to load the detail for this card'], 500);
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => array_merge($detail, [
+                'location' => ['id' => $scope['id'], 'name' => $scope['name']],
+                'start_date' => $startDate->toDateString(),
+                'end_date' => $endDate->toDateString(),
+                'view_mode' => $viewMode,
+                'category_filter' => $filters['category_filter'],
+            ]),
+        ]);
+    }
+
+    public function getCardPreferences(Request $request): JsonResponse
+    {
+        return response()->json(['success' => true, 'data' => ['hidden' => $this->hiddenCards($request)]]);
+    }
+
+    public function saveCardPreferences(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'hidden' => 'present|array|max:200',
+            'hidden.*' => 'string|max:120',
+        ]);
+
+        if (! SchemaSupport::hasTable('user_preferences')) {
+            return response()->json(['success' => false, 'message' => 'Card choices cannot be saved yet. Please try again in a few minutes.'], 503);
+        }
+
+        UserPreference::updateOrCreate(
+            ['user_id' => $request->user()->id, 'key' => UserPreference::ACCOUNTING_CARDS],
+            ['value' => ['hidden' => array_values(array_unique($validated['hidden']))]]
+        );
+
+        return response()->json(['success' => true, 'data' => ['hidden' => $this->hiddenCards($request)]]);
+    }
+
+    private function hiddenCards(Request $request): array
+    {
+        if (! SchemaSupport::hasTable('user_preferences')) {
+            return [];
+        }
+
+        $value = UserPreference::where('user_id', $request->user()->id)
+            ->where('key', UserPreference::ACCOUNTING_CARDS)
+            ->value('value');
+
+        $value = is_string($value) ? json_decode($value, true) : $value;
+
+        return array_values(array_filter((array) ($value['hidden'] ?? []), 'is_string'));
     }
 
     public function getSummaryTrend(Request $request): JsonResponse
@@ -371,13 +462,18 @@ class AccountingAnalyticsController extends Controller
             fputcsv($file, ['Customer Fees', '$' . number_format($reportData['summary']['fee_amount'], 2)]);
             fputcsv($file, ['Tax Charged', '$' . number_format($reportData['summary']['tax_amount'], 2)]);
             fputcsv($file, ['Total Billed', '$' . number_format($reportData['summary']['total_billed'], 2)]);
-            fputcsv($file, ['Collected', '$' . number_format($reportData['summary']['grand_total'], 2)]);
+            fputcsv($file, ['Collected (incl. booking fees)', '$' . number_format($reportData['summary']['collected'] ?? $reportData['summary']['grand_total'], 2)]);
+            fputcsv($file, ['Booking Fee', '$' . number_format($reportData['summary']['booking_fee'] ?? 0, 2)]);
+            fputcsv($file, ['Deposits', '$' . number_format($reportData['summary']['deposits'] ?? 0, 2)]);
+            fputcsv($file, ['Full Payments', '$' . number_format($reportData['summary']['full_payments'] ?? 0, 2)]);
+            fputcsv($file, ['Balance Payments', '$' . number_format($reportData['summary']['balance_payments'] ?? 0, 2)]);
+            fputcsv($file, ['Paid without a payment record', '$' . number_format($reportData['summary']['unlinked_paid'] ?? 0, 2)]);
             fputcsv($file, ['Open Balance', '$' . number_format($reportData['summary']['balance_due'], 2)]);
             fputcsv($file, []);
 
             foreach ($reportData['categories'] as $category) {
                 fputcsv($file, [strtoupper($category['name'])]);
-                fputcsv($file, ['Item', 'Sub-Category', 'Qty', 'Gross Sales', 'Discounts', 'Customer Fees', 'Tax Charged', 'Total Billed', 'Collected', 'Open Balance']);
+                fputcsv($file, ['Item', 'Sub-Category', 'Qty', 'Gross Sales', 'Discounts', 'Customer Fees', 'Tax Charged', 'Total Billed', 'Collected (before booking fee)', 'Open Balance']);
 
                 $byLabel = [];
 

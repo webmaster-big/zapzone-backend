@@ -15,6 +15,7 @@ use App\Models\Payment;
 use App\Models\TicketOrder;
 use App\Models\User;
 use App\Models\Waiver;
+use App\Support\BookingFee;
 use App\Support\PartyOrganizerLink;
 use App\Support\TemplatePlaceholders;
 use Database\Seeders\DefaultEmailNotificationSeeder;
@@ -142,22 +143,19 @@ class EmailNotificationService
 
             if ($recipient) {
                 $mailable = new TicketOrderReceipt($order, $order->qr_code);
+                $qrCid = $order->qr_code && base64_decode($order->qr_code, true) !== false
+                    ? self::inlineQrId('order', $order->id)
+                    : null;
 
                 $html = view('emails.ticket-order-receipt', [
                     'order' => $order,
                     'lines' => $mailable->lines,
                     'qrCodeBase64' => $order->qr_code,
+                    'qrCid' => $qrCid,
+                    'bookingFee' => $mailable->bookingFee,
                 ])->render();
 
-                $attachments = [];
-
-                if ($order->qr_code && base64_decode($order->qr_code, true) !== false) {
-                    $attachments[] = [
-                        'data' => $order->qr_code,
-                        'filename' => 'order-qrcode.png',
-                        'mime_type' => 'image/png',
-                    ];
-                }
+                $attachments = $qrCid !== null ? self::qrParts($order->qr_code, $qrCid, 'order-qrcode.png') : [];
 
                 $this->sendEmail(
                     $recipient,
@@ -387,12 +385,16 @@ class EmailNotificationService
                     }
                 }
 
+                if (in_array($notification->trigger_type, self::RECEIPT_TRIGGERS, true)) {
+                    $template = $this->withBookingFeeNote($template, $variables, $type);
+                }
+
                 $subject = $this->replaceVariables($notification->getEffectiveSubject(), $variables);
                 $body = $this->renderBody($template, $variables);
 
                 $htmlBody = $this->generateHtmlEmail($body);
 
-                $attachments = $this->buildAttachments($entity, $type, $notification->include_qr_code);
+                $attachments = $this->buildAttachments($entity, $type, $notification->include_qr_code, $htmlBody);
 
                 $this->sendEmail(
                     $recipient['email'],
@@ -713,9 +715,7 @@ class EmailNotificationService
             $link = $variables['waiver_link'] ?? $this->waiverLinkFor($entity, $type);
             $variables['waiver_link'] = $link;
             $variables['waiver_section'] = $link ? $this->waiverSectionHtml($link) : '';
-            $variables['waiver_line'] = $link
-                ? 'To save time at check-in, please complete your waiver before you arrive: ' . $link
-                : '';
+            $variables['waiver_line'] = $link ? self::waiverLine($link) : '';
             $variables['escape_room_checkin_link'] = '';
 
             $checkInLink = $type === 'booking' ? $this->escapeRoomCheckInLinkFor($entity) : '';
@@ -725,7 +725,7 @@ class EmailNotificationService
                 $variables['party_link'] = $partyLink;
                 $variables['party_section'] = $partyLink !== '' ? $this->partySectionHtml($partyLink) : '';
                 $variables['party_line'] = $partyLink !== ''
-                    ? 'Sign in to invite your party guests, send waiver links and see who has signed: ' . $partyLink
+                    ? 'Invite your party guests, send waiver links and see who has signed: ' . $partyLink
                     : '';
             }
 
@@ -791,10 +791,42 @@ class EmailNotificationService
 
         return <<<HTML
 <div style="margin: 24px 0; padding: 20px; background: #f5f3ff; border: 1px solid #ddd6fe; border-radius: 8px; text-align: center;">
-    <p style="margin: 0 0 14px 0; font-size: 14px; color: #4c1d95; line-height: 1.5;">Sign in to invite your party guests, send waiver links and see who has signed.</p>
+    <p style="margin: 0 0 14px 0; font-size: 14px; color: #4c1d95; line-height: 1.5;">Invite your party guests, send waiver links and see who has signed.</p>
     <a href="{$link}" style="display: inline-block; background-color: #6d28d9; color: #ffffff; padding: 11px 26px; text-decoration: none; border-radius: 6px; font-weight: 600; font-size: 14px;">Manage party invitations and waivers</a>
 </div>
 HTML;
+    }
+
+    public const RECEIPT_TRIGGERS = [
+        EmailNotification::TRIGGER_BOOKING_CREATED,
+        EmailNotification::TRIGGER_BOOKING_CONFIRMED,
+        EmailNotification::TRIGGER_PURCHASE_CREATED,
+        EmailNotification::TRIGGER_PURCHASE_CONFIRMED,
+        EmailNotification::TRIGGER_EVENT_CONFIRMED,
+    ];
+
+    public function withBookingFeeNote(string $template, array $variables, string $type): string
+    {
+        [$note, $total] = match ($type) {
+            'booking' => ['booking_fee_note', 'booking_total'],
+            'purchase' => ['purchase_booking_fee_note', 'purchase_total'],
+            'event' => ['event_booking_fee_note', 'event_total'],
+            default => [null, null],
+        };
+
+        if ($note === null || ($variables[$note] ?? '') === '' || preg_match('/\{\{\s*[a-z_]*(booking_fee|paid_with_fee)[a-z_]*\s*\}\}/', $template)) {
+            return $template;
+        }
+
+        if (preg_match('/\{\{\s*' . $total . '\s*\}\}(\s*<\/span>)?/', $template, $match, PREG_OFFSET_CAPTURE)) {
+            return substr_replace($template, '{{' . $note . '}}', $match[0][1] + strlen($match[0][0]), 0);
+        }
+
+        $bodyClose = stripos($template, '</body>');
+
+        return $bodyClose !== false
+            ? substr_replace($template, '{{' . $note . '}}' . "\n", $bodyClose, 0)
+            : $template . "\n{{" . $note . '}}';
     }
 
     public function withPartySection(string $template, array $variables): string
@@ -945,6 +977,8 @@ HTML;
 
         $total = (float) ($purchase->total_amount ?? 0);
         $paid = (float) ($purchase->amount_paid ?? 0);
+        $bookingFee = BookingFee::netForPayable(Payment::TYPE_EVENT_PURCHASE, $purchase->id);
+        $paidWithFee = round($paid + $bookingFee, 2);
 
         return array_merge($this->buildCommonVariables($location, $company), [
             'customer_name' => $customer ? trim($customer->first_name . ' ' . $customer->last_name) : ($purchase->guest_name ?? 'Guest'),
@@ -962,6 +996,9 @@ HTML;
             'event_total' => '$' . number_format($total, 2),
             'event_amount_paid' => '$' . number_format($paid, 2),
             'event_balance' => '$' . number_format(max($total - $paid, 0), 2),
+            'event_booking_fee' => '$' . number_format($bookingFee, 2),
+            'event_paid_with_fee' => '$' . number_format($paidWithFee, 2),
+            'event_booking_fee_note' => $this->bookingFeeNote($bookingFee, $paidWithFee, $total),
             'event_notes' => $purchase->notes ?? '',
             'event_created_at' => $purchase->created_at?->format('F j, Y g:i A') ?? '',
         ]);
@@ -996,6 +1033,8 @@ HTML;
         $location = $booking->location;
         $room = $booking->room;
         $company = $location?->company;
+        $bookingFee = BookingFee::netForPayable(Payment::TYPE_BOOKING, $booking->id);
+        $bookingPaidWithFee = round((float) ($booking->amount_paid ?? 0) + $bookingFee, 2);
 
         $addOnItems = [];
         $addOnsTotal = 0;
@@ -1015,9 +1054,8 @@ HTML;
         $addOnsList = implode('<br>', $addOnItems);
 
         $qrCodeHtml = '';
-        if ($includeQrCode && $booking->qr_code_path) {
-            $qrCodeUrl = Storage::url($booking->qr_code_path);
-            $qrCodeHtml = '<img src="' . e($qrCodeUrl) . '" alt="Booking QR Code" style="width: 150px; height: 150px;" />';
+        if ($includeQrCode && self::storedQrFile($booking->qr_code_path) !== null) {
+            $qrCodeHtml = '<img src="cid:' . e(self::inlineQrId('booking', $booking->id)) . '" alt="Booking QR Code" width="150" height="150" style="width: 150px; height: 150px;" />';
         }
 
         $locationAddress = $location
@@ -1045,6 +1083,9 @@ HTML;
             'booking_total' => '$' . number_format($booking->total_amount ?? 0, 2),
             'booking_amount_paid' => '$' . number_format($booking->amount_paid ?? 0, 2),
             'booking_balance' => '$' . number_format(($booking->total_amount ?? 0) - ($booking->amount_paid ?? 0), 2),
+            'booking_fee' => '$' . number_format($bookingFee, 2),
+            'booking_paid_with_fee' => '$' . number_format($bookingPaidWithFee, 2),
+            'booking_fee_note' => $this->bookingFeeNote($bookingFee, $bookingPaidWithFee, (float) ($booking->total_amount ?? 0)),
             'booking_payment_status' => ucfirst($booking->payment_status ?? ''),
             'booking_payment_method' => ucfirst($booking->payment_method ?? ''),
             'booking_notes' => $booking->notes ?? '',
@@ -1104,6 +1145,8 @@ HTML;
         $attraction = $purchase->attraction;
         $location = $attraction?->location;
         $company = $location?->company;
+        $purchaseFee = BookingFee::netForPayable(Payment::TYPE_ATTRACTION_PURCHASE, $purchase->id);
+        $purchasePaidWithFee = round((float) ($purchase->amount_paid ?? 0) + $purchaseFee, 2);
 
         $qrCodeHtml = '';
         if ($includeQrCode && $purchase->qrcode_path) {
@@ -1139,6 +1182,9 @@ HTML;
             'purchase_total' => '$' . number_format($purchase->total_amount ?? 0, 2),
             'purchase_amount_paid' => '$' . number_format($purchase->amount_paid ?? 0, 2),
             'purchase_balance' => '$' . number_format(($purchase->total_amount ?? 0) - ($purchase->amount_paid ?? 0), 2),
+            'purchase_booking_fee' => '$' . number_format($purchaseFee, 2),
+            'purchase_paid_with_fee' => '$' . number_format($purchasePaidWithFee, 2),
+            'purchase_booking_fee_note' => $this->bookingFeeNote($purchaseFee, $purchasePaidWithFee, (float) ($purchase->total_amount ?? 0)),
             'purchase_payment_method' => ucfirst($purchase->payment_method ?? ''),
             'purchase_notes' => $purchase->notes ?? '',
             'purchase_created_at' => $purchase->created_at?->format('F j, Y g:i A') ?? '',
@@ -1227,7 +1273,26 @@ HTML;
         return '-$' . number_format($amount, 2) . ($names !== '' ? " ({$names})" : '');
     }
 
-    public const HTML_VARIABLES = ['waiver_section', 'qr_code', 'addons_list', 'location_breakdown_rows', 'category_breakdown_rows', 'receipts_location_table', 'unclassified_receipts_row', 'category_sales_rows', 'party_section'];
+    public const HTML_VARIABLES = ['waiver_section', 'qr_code', 'addons_list', 'location_breakdown_rows', 'category_breakdown_rows', 'receipts_location_table', 'unclassified_receipts_row', 'category_sales_rows', 'party_section', 'booking_fee_note', 'purchase_booking_fee_note', 'event_booking_fee_note'];
+
+    public function bookingFeeNote(float $fee, float $paidWithFee, ?float $orderTotal = null): string
+    {
+        if ($fee <= 0) {
+            return '';
+        }
+
+        $line = fn (string $label, float $value): string => '<div style="clear: both; padding-top: 6px; font-size: 13px; color: #6b7280;">'
+            . $label . '<span style="color: #111827; float: right;">$' . number_format($value, 2) . '</span></div>';
+
+        return $line('Booking fee', $fee)
+            . ($orderTotal !== null ? $line('Total with booking fee', round($orderTotal + $fee, 2)) : '')
+            . $line('Amount paid (incl. booking fee)', $paidWithFee);
+    }
+
+    public static function waiverLine(string $link): string
+    {
+        return 'To save time at check-in, please complete your waiver before you arrive: ' . $link;
+    }
 
     public function replaceVariables(string $content, array $variables): string
     {
@@ -1276,45 +1341,74 @@ HTML;
                     ->subject($subject)
                     ->from(config('mail.from.address'), $variables['company_name'] ?? config('mail.from.name'));
 
-                foreach ($attachments as $attachment) {
-                    if (isset($attachment['data'], $attachment['content_id'])) {
-                        $message->getSymfonyMessage()->addPart(
-                            (new \Symfony\Component\Mime\Part\DataPart(
-                                base64_decode($attachment['data']),
-                                $attachment['filename'] ?? 'image.jpg',
-                                $attachment['mime_type'] ?? 'image/jpeg'
-                            ))->asInline()->setContentId($attachment['content_id'])
-                        );
-                    } elseif (isset($attachment['data'])) {
-                        $message->attachData(
-                            base64_decode($attachment['data']),
-                            $attachment['filename'] ?? 'attachment',
-                            ['mime' => $attachment['mime_type'] ?? 'application/octet-stream']
-                        );
-                    } elseif (isset($attachment['path']) && file_exists($attachment['path'])) {
-                        $message->attach($attachment['path'], [
-                            'as' => $attachment['filename'] ?? basename($attachment['path']),
-                            'mime' => $attachment['mime_type'] ?? null,
-                        ]);
-                    }
-                }
+                self::attachParts($message, $attachments);
             });
         }
     }
 
-    protected function buildAttachments($entity, string $type, bool $includeQrCode = true): array
+    public static function attachParts($message, array $attachments): void
+    {
+        foreach ($attachments as $attachment) {
+            if (isset($attachment['data'], $attachment['content_id'])) {
+                $message->getSymfonyMessage()->addPart(
+                    (new \Symfony\Component\Mime\Part\DataPart(
+                        base64_decode($attachment['data']),
+                        $attachment['filename'] ?? 'image.jpg',
+                        $attachment['mime_type'] ?? 'image/jpeg'
+                    ))->asInline()->setContentId($attachment['content_id'])
+                );
+            } elseif (isset($attachment['data'])) {
+                $message->attachData(
+                    base64_decode($attachment['data']),
+                    $attachment['filename'] ?? 'attachment',
+                    ['mime' => $attachment['mime_type'] ?? 'application/octet-stream']
+                );
+            } elseif (isset($attachment['path']) && file_exists($attachment['path'])) {
+                $message->attach($attachment['path'], [
+                    'as' => $attachment['filename'] ?? basename($attachment['path']),
+                    'mime' => $attachment['mime_type'] ?? null,
+                ]);
+            }
+        }
+    }
+
+    public static function inlineQrId(string $kind, int|string $id): string
+    {
+        return $kind . '-qr-' . $id . '@zapzone';
+    }
+
+    public static function storedQrFile(?string $path): ?string
+    {
+        if (! $path) {
+            return null;
+        }
+
+        $fullPath = storage_path('app/public/' . $path);
+
+        return is_file($fullPath) ? $fullPath : null;
+    }
+
+    public static function qrParts(string $base64Png, string $contentId, string $filename): array
+    {
+        return [
+            ['data' => $base64Png, 'filename' => $filename, 'mime_type' => 'image/png', 'content_id' => $contentId],
+            ['data' => $base64Png, 'filename' => $filename, 'mime_type' => 'image/png'],
+        ];
+    }
+
+    protected function buildAttachments($entity, string $type, bool $includeQrCode = true, ?string $html = null): array
     {
         $attachments = [];
 
-        if ($type === 'booking' && $includeQrCode && $entity->qr_code_path) {
-            $fullPath = storage_path('app/public/' . $entity->qr_code_path);
-            if (file_exists($fullPath)) {
-                $attachments[] = [
-                    'data' => base64_encode(file_get_contents($fullPath)),
-                    'filename' => 'booking-qrcode.png',
-                    'mime_type' => 'image/png',
-                ];
+        if ($type === 'booking' && $includeQrCode && ($qrFile = self::storedQrFile($entity->qr_code_path)) !== null) {
+            $contentId = self::inlineQrId('booking', $entity->id);
+            $parts = self::qrParts(base64_encode(file_get_contents($qrFile)), $contentId, 'booking-qrcode.png');
+
+            if ($html !== null && ! str_contains($html, 'cid:' . $contentId)) {
+                $parts = array_values(array_filter($parts, fn (array $part) => ! isset($part['content_id'])));
             }
+
+            array_push($attachments, ...$parts);
         }
 
         if ($type === 'purchase' && $includeQrCode && $entity->qrcode_path) {
@@ -1375,17 +1469,17 @@ HTML;
 
             if ($defaultNotification && $defaultNotification->is_active) {
                 $subject = $this->replaceVariables($defaultNotification->getEffectiveSubject(), $variables);
-                $body = $this->renderBody($this->withPartySection($defaultNotification->getEffectiveBody(), $variables), $variables);
+                $body = $this->renderBody($this->withBookingFeeNote($this->withPartySection($defaultNotification->getEffectiveBody(), $variables), $variables, 'booking'), $variables);
 
                 $this->createDefaultLog($defaultNotification, $customerEmail, $booking);
             } else {
                 $subject = "Booking Confirmation - {$variables['booking_reference']}";
-                $body = $this->renderBody($this->withPartySection($this->getDefaultBookingEmailBody(), $variables), $variables);
+                $body = $this->renderBody($this->withBookingFeeNote($this->withPartySection($this->getDefaultBookingEmailBody(), $variables), $variables, 'booking'), $variables);
             }
 
             $htmlBody = $this->generateHtmlEmail($body);
 
-            $attachments = $this->buildAttachments($booking, 'booking', true);
+            $attachments = $this->buildAttachments($booking, 'booking', true, $htmlBody);
 
             $this->sendEmail($customerEmail, $subject, $htmlBody, $variables, $attachments, true);
 
@@ -1431,12 +1525,12 @@ HTML;
 
             if ($defaultNotification && $defaultNotification->is_active) {
                 $subject = $this->replaceVariables($defaultNotification->getEffectiveSubject(), $variables);
-                $body = $this->renderBody($defaultNotification->getEffectiveBody(), $variables);
+                $body = $this->renderBody($this->withBookingFeeNote($defaultNotification->getEffectiveBody(), $variables, 'purchase'), $variables);
 
                 $this->createDefaultLog($defaultNotification, $customerEmail, $purchase);
             } else {
                 $subject = "Purchase Confirmation - {$variables['attraction_name']}";
-                $body = $this->renderBody($this->getDefaultPurchaseEmailBody(), $variables);
+                $body = $this->renderBody($this->withBookingFeeNote($this->getDefaultPurchaseEmailBody(), $variables, 'purchase'), $variables);
             }
 
             $htmlBody = $this->generateHtmlEmail($body);
@@ -1589,6 +1683,9 @@ HTML;
                     'booking_total' => 'Total amount',
                     'booking_amount_paid' => 'Amount paid',
                     'booking_balance' => 'Remaining balance',
+                    'booking_fee' => 'Booking fee charged on booking-site card payments',
+                    'booking_paid_with_fee' => 'Amount paid including the booking fee',
+                    'booking_fee_note' => 'Booking fee and amount-paid lines (blank when there is no booking fee)',
                     'booking_payment_status' => 'Payment status',
                     'booking_payment_method' => 'Payment method',
                     'booking_notes' => 'Booking notes',
@@ -1619,7 +1716,7 @@ HTML;
                 'Waiver' => [
                     'waiver_section' => 'Box with a Complete Your Waiver button; empty when no waiver applies',
                     'party_section' => 'Box with a Manage party invitations and waivers button; empty unless the package sends party invitations and waivers',
-                    'party_link' => 'Link to the party organizer page (sign-in required); empty unless the package sends party invitations and waivers',
+                    'party_link' => 'Link to the party organizer page (opens without signing in); empty unless the package sends party invitations and waivers',
                     'party_line' => 'One plain-text sentence with the party organizer link, for text messages',
                     'waiver_link' => 'Link to sign the waiver; empty when no waiver applies',
                     'waiver_line' => 'One sentence with the waiver link, handy for plain text; empty when no waiver applies',
@@ -1647,6 +1744,9 @@ HTML;
                     'purchase_total' => 'Total amount',
                     'purchase_amount_paid' => 'Amount paid',
                     'purchase_balance' => 'Remaining balance',
+                    'purchase_booking_fee' => 'Booking fee charged on booking-site card payments',
+                    'purchase_paid_with_fee' => 'Amount paid including the booking fee',
+                    'purchase_booking_fee_note' => 'Booking fee and amount-paid lines (blank when there is no booking fee)',
                     'purchase_payment_method' => 'Payment method',
                     'purchase_notes' => 'Purchase notes',
                     'purchase_created_at' => 'Purchase creation date/time',
@@ -1678,6 +1778,9 @@ HTML;
                     'event_total' => 'Order total',
                     'event_amount_paid' => 'Amount paid',
                     'event_balance' => 'Remaining balance',
+                    'event_booking_fee' => 'Booking fee charged on booking-site card payments',
+                    'event_paid_with_fee' => 'Amount paid including the booking fee',
+                    'event_booking_fee_note' => 'Booking fee and amount-paid lines (blank when there is no booking fee)',
                     'event_notes' => 'Notes on the order',
                     'event_created_at' => 'When the order was placed',
                 ],

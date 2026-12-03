@@ -13,6 +13,7 @@ use App\Models\SmsNotification;
 use App\Models\SmsNotificationLog;
 use App\Models\User;
 use App\Models\Waiver;
+use App\Support\BookingFee;
 use Database\Seeders\DefaultSmsNotificationSeeder;
 use Illuminate\Support\Facades\Log;
 
@@ -135,7 +136,7 @@ class SmsNotificationService
         $items = $order->item_count . ' ' . ($order->item_count === 1 ? 'item' : 'items');
         $tickets = $order->ticket_count . ' ' . ($order->ticket_count === 1 ? 'ticket' : 'tickets');
         $body = "ZapZone order {$order->reference_number}{$venue}: {$items}, {$tickets}, $"
-            . number_format((float) $order->total_amount, 2)
+            . number_format((float) $order->total_amount + BookingFee::netForPayable(Payment::TYPE_TICKET_ORDER, $order->id), 2)
             . '. Show this reference when you arrive.';
 
         try {
@@ -251,6 +252,15 @@ class SmsNotificationService
         }
 
         $variables = $this->variableSource->buildVariables($entity, $type, false);
+
+        if ($type === 'purchase' && $entity instanceof AttractionPurchase) {
+            $purchaseFee = BookingFee::netForPayable(Payment::TYPE_ATTRACTION_PURCHASE, $entity->id);
+
+            if ($purchaseFee > 0) {
+                $variables['purchase_total'] = '$' . number_format((float) $entity->total_amount + $purchaseFee, 2);
+            }
+        }
+
         $message = $this->toPlainText($this->replaceVariables($notification->getEffectiveBody(), $variables));
         $othersMessage = ($variables['party_link'] ?? '') === ''
             ? $message
@@ -444,6 +454,11 @@ class SmsNotificationService
             ->where('phone', '!=', '')
             ->pluck('phone')
             ->toArray();
+    }
+
+    public function render(string $body, array $variables): string
+    {
+        return $this->toPlainText($this->replaceVariables($body, $variables));
     }
 
     protected function replaceVariables(string $content, array $variables): string

@@ -294,7 +294,7 @@ class BookingController extends Controller
                     'attractions:id,name,price',  // BelongsToMany - pivot data loaded automatically
                     'addOns:id,name',       // BelongsToMany - pivot data loaded automatically
                     'customFieldResponses:id,respondable_type,respondable_id,label,value',
-                    'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at',
+                    'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at'),
                     'timeSlots:id,booking_id,room_id,status',
                     'timeSlots.room:id,name',
                 ]);
@@ -474,7 +474,7 @@ class BookingController extends Controller
                 'creator:id,first_name,last_name',
                 'attractions:id,name,price',
                 'addOns:id,name',
-                'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at',
+                'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at'),
             ]);
 
         if ($refusal = $this->limitListingToRequester($query, $request)) {
@@ -922,6 +922,7 @@ class BookingController extends Controller
                     'participants' => (int) $earlierAttempt->participants,
                     'total_amount' => (float) $earlierAttempt->total_amount,
                     'amount_paid' => (float) $earlierAttempt->amount_paid,
+                    'booking_fee' => \App\Support\BookingFee::netForPayable(\App\Models\Payment::TYPE_BOOKING, $earlierAttempt->id),
                 ],
             ], 409);
         }
@@ -1179,6 +1180,18 @@ class BookingController extends Controller
             ]);
             if ($rejection) {
                 return response()->json(['success' => false, 'code' => 'PRICE_MISMATCH', 'message' => $rejection], 422);
+            }
+
+            $trustedFees = app(CheckoutTotalGuard::class)->trustedAppliedFees(
+                $validated['applied_fees'] ?? null,
+                $expectation['fees'] ?? [],
+                $checkoutActor,
+                ['fee_name', 'fee_amount', 'fee_application_type', 'fee_label', 'fee_calculation_type', 'fee_support_id'],
+                ['purchase_type' => 'booking', 'package_id' => $bookedPackage->id, 'location_id' => $validated['location_id']]
+            );
+
+            if ($trustedFees !== ($validated['applied_fees'] ?? null)) {
+                $validated['applied_fees'] = $trustedFees;
             }
         }
 
@@ -1692,7 +1705,7 @@ class BookingController extends Controller
                 'checkedInByUser:id,first_name,last_name',
                 'attractions:id,name,price',  // BelongsToMany - pivot data loaded automatically
                 'addOns:id,name',       // BelongsToMany - pivot data loaded automatically
-                'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at',
+                'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at'),
             ]);
 
         $this->applyAuthScope($query, $request);
@@ -2217,7 +2230,7 @@ class BookingController extends Controller
 
     public function show(Request $request, Booking $booking): JsonResponse
     {
-        $booking->load(['customer', 'package', 'location', 'room', 'creator', 'giftCard', 'promo', 'attractions', 'addOns', 'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,notes,paid_at,created_at', 'customFieldResponses', 'timeSlots:id,booking_id,room_id,status', 'timeSlots.room:id,name']);
+        $booking->load(['customer', 'package', 'location', 'room', 'creator', 'giftCard', 'promo', 'attractions', 'addOns', 'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,notes,paid_at,created_at'), 'customFieldResponses', 'timeSlots:id,booking_id,room_id,status', 'timeSlots.room:id,name']);
 
         if (!$this->authorizeRecordScope($booking)) {
             return response()->json([
@@ -4286,7 +4299,7 @@ class BookingController extends Controller
             'customer',
             'package',
             'room',
-            'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at',
+            'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at'),
             ...self::SPACE_RELATIONS,
         ]);
 

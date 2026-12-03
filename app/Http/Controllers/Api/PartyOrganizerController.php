@@ -237,13 +237,38 @@ class PartyOrganizerController extends Controller
 
     private function refusal(Request $request, Booking $booking, bool $changing = false): ?JsonResponse
     {
-        $customer = $request->user();
+        $customer = $request->user('sanctum');
+        $given = PartyOrganizerLink::presentedKey($request);
 
-        if (! self::customerOwnsBooking($customer, $booking) && ! PartyOrganizerLink::grants($request->query('k'), $customer, $booking)) {
-            return response()->json([
-                'success' => false,
-                'message' => 'This party belongs to a different account. Open the link in your booking confirmation email and sign in with the email address it was sent to.',
-            ], 403);
+        if (! self::customerOwnsBooking($customer, $booking) && ! PartyOrganizerLink::grants($given, $customer, $booking)) {
+            if (PartyOrganizerLink::opens($given, $booking)) {
+                if (! PartyOrganizerLink::stillOpen($booking)) {
+                    $booking->loadMissing('location');
+                    $venue = trim(($booking->location?->name ?: 'the venue') . ($booking->location?->phone ? ' at ' . $booking->location->phone : ''));
+
+                    return response()->json([
+                        'success' => false,
+                        'code' => 'PARTY_LINK_EXPIRED',
+                        'message' => "This party link has expired. It worked through the day of the booking. If you need help, please contact {$venue}.",
+                    ], 410);
+                }
+            } elseif ($given !== null && $given !== '') {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'PARTY_LINK_INVALID',
+                    'message' => 'This party link is not valid. Please open the link in your most recent booking email.',
+                ], 403);
+            } elseif (! $customer) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Open the link in your booking confirmation email to see this party.',
+                ], 401);
+            } else {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'This party belongs to a different account. Open the link in your booking confirmation email and sign in with the email address it was sent to.',
+                ], 403);
+            }
         }
 
         $booking->loadMissing(['package', 'location']);

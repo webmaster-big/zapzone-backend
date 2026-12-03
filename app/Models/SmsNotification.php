@@ -44,6 +44,13 @@ class SmsNotification extends Model
     const TRIGGER_WAIVER_BULK_CHAPERONE = 'waiver_bulk_chaperone';
     const TRIGGER_WAIVER_PARENT_INVITE = 'waiver_parent_invite';
 
+    const WAIVER_LINK_TRIGGERS = [
+        self::TRIGGER_WAIVER_STAFF_SENT,
+        self::TRIGGER_WAIVER_REMINDER,
+        self::TRIGGER_WAIVER_BULK_CHAPERONE,
+        self::TRIGGER_WAIVER_PARENT_INVITE,
+    ];
+
     // Default keys (one row per template). Segment x lifecycle.
     const DEFAULT_BOOKING_CONFIRMATION_CUSTOMER = 'booking_confirmation_customer';
     const DEFAULT_BOOKING_REMINDER_CUSTOMER = 'booking_reminder_customer';
@@ -182,7 +189,7 @@ class SmsNotification extends Model
 
     public function isBodyCustomized(): bool
     {
-        if (!$this->is_default) {
+        if (! $this->is_default && ($this->default_key === null || $this->default_body === null)) {
             return false;
         }
 
@@ -288,19 +295,74 @@ class SmsNotification extends Model
             return collect();
         }
 
-        return self::active()
+        $locationId = self::waiverLocationId($waiver);
+
+        $candidates = self::active()
             ->forTrigger($triggerType)
             ->where('company_id', $companyId)
             ->where(function ($query) {
                 $query->where('entity_type', self::ENTITY_WAIVER)
                     ->orWhere('entity_type', self::ENTITY_ALL);
             })
-            ->where(function ($query) use ($waiver) {
-                $query->whereNull('location_id')
-                    ->orWhere('location_id', $waiver->location_id);
+            ->where(function ($query) use ($locationId) {
+                $query->whereNull('location_id');
+
+                if ($locationId !== null) {
+                    $query->orWhere('location_id', $locationId);
+                }
             })
             ->get()
             ->filter(fn ($n) => $n->appliesToEntity($waiver->waiver_template_id));
+
+        $localKeys = $candidates->whereNotNull('location_id')->pluck('default_key')->filter()->all();
+
+        return $candidates
+            ->reject(fn ($n) => $n->location_id === null && $n->default_key !== null && in_array($n->default_key, $localKeys, true))
+            ->values();
+    }
+
+    public static function waiverLocationId(Waiver $waiver): ?int
+    {
+        $locationId = $waiver->location_id
+            ?? $waiver->booking?->location_id
+            ?? $waiver->attractionPurchase?->attraction?->location_id
+            ?? $waiver->eventPurchase?->location_id
+            ?? $waiver->event?->location_id
+            ?? $waiver->bulkInvite?->location_id
+            ?? $waiver->bulkInvite?->booking?->location_id;
+
+        return $locationId !== null ? (int) $locationId : null;
+    }
+
+    public static function bodyProblems(string $triggerType, ?string $body): array
+    {
+        if ($body === null) {
+            return [];
+        }
+
+        if (trim($body) === '') {
+            return ['The message cannot be empty.'];
+        }
+
+        if (! in_array($triggerType, self::WAIVER_LINK_TRIGGERS, true)) {
+            return [];
+        }
+
+        $problems = [];
+        $sentText = strip_tags((string) preg_replace('/<\s*br\s*\/?\s*>/i', "\n", $body));
+        $hasLink = fn (string $text): bool => preg_match('/\{\{\s*waiver_link\s*\}\}/', $text) === 1;
+
+        if (! $hasLink($body)) {
+            $problems[] = 'Keep {{waiver_link}} in the message. It is the link guests tap to sign.';
+        } elseif (! $hasLink($sentText)) {
+            $problems[] = 'Put {{waiver_link}} on its own, not inside < > or a link tag. Texts are sent as plain text, so anything inside < > is removed and guests would get no link.';
+        }
+
+        if (! preg_match('/\{\{\s*company_name\s*\}\}/', $sentText)) {
+            $problems[] = 'Keep {{company_name}} in the message so guests and phone carriers can tell who the text is from.';
+        }
+
+        return $problems;
     }
 
     public static function findForConcern($concern, string $triggerType): \Illuminate\Support\Collection

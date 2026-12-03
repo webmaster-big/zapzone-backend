@@ -120,6 +120,20 @@
                                                 ${{ number_format($order->total_amount, 2) }}
                                             </td>
                                         </tr>
+                                        @if(($bookingFee ?? 0) > 0)
+                                            <tr>
+                                                <td style="font-size:14px;color:#67707f;padding-top:6px;">Booking fee</td>
+                                                <td align="right" style="font-size:14px;padding-top:6px;">${{ number_format($bookingFee, 2) }}</td>
+                                            </tr>
+                                            <tr>
+                                                <td style="font-size:14px;color:#67707f;">Total with booking fee</td>
+                                                <td align="right" style="font-size:14px;">${{ number_format((float) $order->total_amount + $bookingFee, 2) }}</td>
+                                            </tr>
+                                            <tr>
+                                                <td style="font-size:14px;color:#67707f;">Amount paid (incl. booking fee)</td>
+                                                <td align="right" style="font-size:14px;font-weight:700;">${{ number_format((float) $order->amount_paid + $bookingFee, 2) }}</td>
+                                            </tr>
+                                        @endif
                                         @if($order->remaining_balance > 0)
                                             <tr>
                                                 <td colspan="2" style="padding-top:6px;font-size:13px;color:#8a4b00;">
@@ -138,7 +152,7 @@
                     <tr>
                         <td align="center" style="padding:8px 24px 24px;">
                             <p style="margin:0 0 10px;font-size:13px;color:#67707f;">Show this at the door to check in your whole order.</p>
-                            <img src="data:image/png;base64,{{ $qrCodeBase64 }}" alt="Order check-in code" width="180" height="180" style="display:block;margin:0 auto;border:1px solid #e3e7ee;border-radius:8px;">
+                            <img src="{{ ($qrCid ?? null) ? 'cid:' . $qrCid : 'data:image/png;base64,' . $qrCodeBase64 }}" alt="Order check-in code" width="180" height="180" style="display:block;margin:0 auto;border:1px solid #e3e7ee;border-radius:8px;">
                         </td>
                     </tr>
                 @endif

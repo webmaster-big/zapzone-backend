@@ -15,6 +15,7 @@ use App\Models\WaiverTemplate;
 use App\Services\EmailNotificationService;
 use App\Services\WaiverService;
 use App\Support\PartyOrganizerLink;
+use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Routing\Middleware\ThrottleRequests;
 use Illuminate\Support\Facades\Hash;
@@ -210,7 +211,8 @@ class PartyInvitationsTest extends TestCase
         $configured = $this->toCustomer($this->confirm($booking));
         $this->assertNotEmpty($configured, 'the configured confirmation went to the organizer');
         $this->assertStringContainsString('Manage party invitations and waivers', $configured[0]['html']);
-        $this->assertStringContainsString('Sign in to invite your party guests, send waiver links and see who has signed.', $configured[0]['html']);
+        $this->assertStringContainsString('Invite your party guests, send waiver links and see who has signed.', $configured[0]['html']);
+        $this->assertStringNotContainsString('Sign in', $configured[0]['html'], 'the link opens without signing in, so the email must not ask for it');
         $this->assertStringContainsString($link, $configured[0]['html']);
         foreach (array_filter($this->sent, fn (array $email) => $email['to'] !== 'organizer@example.test') as $copy) {
             $this->assertStringNotContainsString('Manage party invitations and waivers', $copy['html'], 'staff copies never carry the organizer link');
@@ -312,8 +314,8 @@ class PartyInvitationsTest extends TestCase
         $this->captureEmails();
         $first = $this->toCustomer($this->confirm($booking))[0]['html'];
         $second = $this->toCustomer($this->confirm($booking))[0]['html'];
-        preg_match('#https://book\.zapzone\.test/customer/party/\d+\?k=[0-9a-f]{40}#', $first, $a);
-        preg_match('#https://book\.zapzone\.test/customer/party/\d+\?k=[0-9a-f]{40}#', $second, $b);
+        preg_match('#https://book\.zapzone\.test/customer/party/\d+\#k=[0-9a-f]{40}#', $first, $a);
+        preg_match('#https://book\.zapzone\.test/customer/party/\d+\#k=[0-9a-f]{40}#', $second, $b);
         $this->assertNotEmpty($a);
         $this->assertSame($a, $b);
 
@@ -321,7 +323,7 @@ class PartyInvitationsTest extends TestCase
             ->whereIn('trigger_type', [EmailNotification::TRIGGER_BOOKING_CREATED, EmailNotification::TRIGGER_BOOKING_CONFIRMED])
             ->update(['is_active' => false]);
         $builtIn = $this->toCustomer($this->confirm($booking))[0]['html'];
-        preg_match('#https://book\.zapzone\.test/customer/party/\d+\?k=[0-9a-f]{40}#', $builtIn, $c);
+        preg_match('#https://book\.zapzone\.test/customer/party/\d+\#k=[0-9a-f]{40}#', $builtIn, $c);
         $this->assertSame($a, $c, 'the built-in confirmation points at the same party page');
 
         $this->asCustomer($this->organizer)->getJson("/api/customer/party/{$booking->id}")->assertOk()->assertJsonPath('data.summary.added', 1);
@@ -337,7 +339,7 @@ class PartyInvitationsTest extends TestCase
 
         $this->captureEmails();
         $html = collect($this->confirm($booking))->firstWhere('to', 'Guest.Parent@Example.test')['html'] ?? '';
-        $this->assertStringContainsString("https://book.zapzone.test/customer/party/{$booking->id}?k={$token}", $html);
+        $this->assertStringContainsString("https://book.zapzone.test/customer/party/{$booking->id}#k={$token}", $html);
 
         $this->asCustomer($organizer)->getJson("/api/customer/party/{$booking->id}")->assertForbidden();
         $this->asCustomer($organizer)->getJson("/api/customer/party/{$booking->id}?k={$token}")
@@ -350,7 +352,6 @@ class PartyInvitationsTest extends TestCase
         $this->asCustomer($organizer)->getJson("/api/customer/party/{$other->id}?k={$token}")->assertForbidden();
         $this->asCustomer($organizer)->getJson("/api/customer/party/{$booking->id}?k=" . substr($token, 0, 39) . 'x')->assertForbidden();
         $this->asCustomer($organizer)->getJson("/api/customer/party/{$booking->id}?k[]={$token}")->assertForbidden();
-        $this->asCustomer($this->customer('stranger@example.test', false))->getJson("/api/customer/party/{$booking->id}?k={$token}")->assertForbidden();
 
         $booking->update(['guest_email' => 'new.address@example.test']);
         $this->asCustomer($organizer)->getJson("/api/customer/party/{$booking->id}?k={$token}")->assertForbidden();
@@ -431,7 +432,7 @@ class PartyInvitationsTest extends TestCase
         app(\App\Services\SmsNotificationService::class)->triggerBookingNotification($booking->fresh(), \App\Models\SmsNotification::TRIGGER_BOOKING_CONFIRMED);
 
         $partyTexts = collect($texts)->filter(fn ($text) => str_contains($text['message'], 'PARTYTEXT'));
-        $this->assertTrue($partyTexts->contains(fn ($text) => str_contains($text['message'], '/customer/party/' . $booking->id . '?k=')), 'the organizer gets the link');
+        $this->assertTrue($partyTexts->contains(fn ($text) => str_contains($text['message'], '/customer/party/' . $booking->id . '#k=')), 'the organizer gets the link');
         $staffCopy = $partyTexts->first(fn ($text) => str_contains($text['to'], '7345550199'));
         $this->assertNotNull($staffCopy);
         $this->assertStringNotContainsString('/customer/party/', $staffCopy['message']);
@@ -601,6 +602,23 @@ class PartyInvitationsTest extends TestCase
         $this->assertStringContainsString('customer%2Fparty%2F41', (string) $stored->referrer);
 
         $this->fresh();
+        $this->withHeaders(['Accept' => 'application/json'])->postJson('/api/analytics/track', [
+            'event_type' => 'page_view',
+            'event_name' => 'page_view',
+            'page_type' => 'party_organizer',
+            'page_url' => 'https://book.zapzone.test/customer/party/41?utm_source=email#k=fragmentkey456',
+            'page_path' => '/customer/party/41',
+            'referrer' => 'https://book.zapzone.test/customer/party/41#k=fragmentkey456',
+            'visitor_id' => 'visitor-party-1',
+            'session_id' => 'session-party-1',
+        ])->assertSuccessful();
+
+        $fromLink = \App\Models\PageView::query()->latest('id')->first();
+        $this->assertStringNotContainsString('fragmentkey456', (string) $fromLink->page_url);
+        $this->assertStringContainsString('utm_source=email', (string) $fromLink->page_url);
+        $this->assertStringNotContainsString('fragmentkey456', (string) $fromLink->referrer);
+
+        $this->fresh();
         $this->withHeaders(['Accept' => 'application/json'])->postJson('/api/analytics/track/batch', [
             'events' => [[
                 'event_type' => 'engagement',
@@ -625,5 +643,114 @@ class PartyInvitationsTest extends TestCase
         $this->withMiddleware(ThrottleRequests::class);
 
         $this->asCustomer($this->organizer)->getJson("/api/customer/party/{$booking->id}")->assertOk();
+    }
+
+    private function openWithLink(Booking $booking, string $key)
+    {
+        $this->fresh();
+
+        return $this->withHeaders(['Accept' => 'application/json', PartyOrganizerLink::HEADER => $key])->getJson("/api/customer/party/{$booking->id}");
+    }
+
+    public function test_the_email_link_opens_the_party_without_signing_in_even_in_a_browser_signed_in_as_staff(): void
+    {
+        $booking = $this->booking($this->party);
+        $other = $this->booking($this->party, ['guest_email' => 'someone.else@example.test']);
+        $token = PartyOrganizerLink::token($booking);
+
+        $this->openWithLink($booking, $token)
+            ->assertOk()
+            ->assertJsonPath('data.booking.reference_number', $booking->reference_number);
+
+        $this->fresh();
+        $this->withHeaders(['Accept' => 'application/json'])->getJson("/api/customer/party/{$booking->id}?k={$token}")->assertOk();
+
+        $this->fresh();
+        $this->actingAs($this->admin, 'sanctum')
+            ->withHeaders([PartyOrganizerLink::HEADER => $token])
+            ->getJson("/api/customer/party/{$booking->id}")
+            ->assertOk()
+            ->assertJsonPath('data.booking.id', $booking->id);
+
+        $this->asCustomer($this->customer('stranger@example.test', false))
+            ->withHeaders([PartyOrganizerLink::HEADER => $token])
+            ->getJson("/api/customer/party/{$booking->id}")
+            ->assertOk();
+
+        $this->fresh();
+        $this->withHeaders(['Accept' => 'application/json', PartyOrganizerLink::HEADER => $token])
+            ->postJson("/api/customer/party/{$booking->id}/guests", ['recipients' => [['name' => 'Jamie Guest', 'email' => 'jamie@example.test']]])
+            ->assertOk()
+            ->assertJsonPath('data.added', 1);
+
+        $refused = $this->openWithLink($other, $token)->assertForbidden()->assertJsonPath('code', 'PARTY_LINK_INVALID');
+        $this->assertStringNotContainsString($other->reference_number, (string) $refused->getContent());
+        $this->openWithLink($booking, substr($token, 0, 39) . 'x')->assertForbidden();
+
+        $this->fresh();
+        $this->actingAs($this->admin, 'sanctum')->getJson("/api/customer/party/{$booking->id}")->assertForbidden();
+        $this->fresh();
+        $this->withHeaders(['Accept' => 'application/json'])->getJson("/api/customer/party/{$booking->id}")->assertUnauthorized();
+
+        $this->fresh();
+        $preflight = $this->call('OPTIONS', "/api/customer/party/{$booking->id}", [], [], [], [
+            'HTTP_ORIGIN' => 'https://booking.zap-zone.com',
+            'HTTP_ACCESS_CONTROL_REQUEST_METHOD' => 'GET',
+            'HTTP_ACCESS_CONTROL_REQUEST_HEADERS' => 'x-party-key',
+        ]);
+        $this->assertContains(PartyOrganizerLink::HEADER, array_map('trim', explode(',', (string) $preflight->headers->get('Access-Control-Allow-Headers'))), 'the browser is allowed to send the link key header');
+    }
+
+    public function test_the_link_works_through_the_booking_day_in_the_venue_time_zone_and_follows_a_reschedule(): void
+    {
+        $booking = $this->booking($this->party, ['booking_date' => '2026-12-19']);
+        $token = PartyOrganizerLink::token($booking);
+
+        try {
+            Carbon::setTestNow(Carbon::parse('2026-12-19 23:59:00', 'America/Detroit'));
+            $this->openWithLink($booking, $token)->assertOk();
+
+            Carbon::setTestNow(Carbon::parse('2026-12-20 00:00:30', 'America/Detroit'));
+            $expired = $this->openWithLink($booking, $token)->assertStatus(410)->assertJsonPath('code', 'PARTY_LINK_EXPIRED');
+            $this->assertStringContainsString('expired', (string) $expired->json('message'));
+            $this->assertStringNotContainsString($token, (string) $expired->getContent());
+
+            Booking::whereKey($booking->id)->update(['booking_date' => '2026-12-26']);
+            $this->openWithLink($booking, $token)->assertOk();
+
+            Booking::whereKey($booking->id)->update(['booking_date' => '2026-12-12']);
+            $this->openWithLink($booking, $token)->assertStatus(410);
+
+            $this->asCustomer($this->organizer)->getJson("/api/customer/party/{$booking->id}")->assertOk();
+
+            Booking::whereKey($booking->id)->update(['booking_date' => '2026-12-19']);
+            $this->location->update(['timezone' => 'Eastern Standard Time']);
+            Carbon::setTestNow(Carbon::parse('2026-12-19 23:30:00', 'America/Detroit'));
+            $this->openWithLink($booking, $token)->assertOk();
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_the_link_key_never_reaches_the_api_log(): void
+    {
+        $logFile = storage_path('logs/party-link-key-test.log');
+        @unlink($logFile);
+        config(['logging.channels.api' => ['driver' => 'single', 'path' => $logFile, 'level' => 'debug']]);
+        app('log')->forgetChannel('api');
+
+        $booking = $this->booking($this->party, ['booking_date' => '2026-01-02']);
+        $other = $this->booking($this->party, ['guest_email' => 'someone.else@example.test']);
+        $token = PartyOrganizerLink::token($booking);
+
+        $this->openWithLink($booking, $token)->assertStatus(410);
+        $this->openWithLink($other, $token)->assertForbidden();
+        $this->fresh();
+        $this->withHeaders(['Accept' => 'application/json'])->getJson("/api/customer/party/{$other->id}?k={$token}")->assertForbidden();
+
+        $logged = (string) @file_get_contents($logFile);
+        @unlink($logFile);
+        $this->assertStringContainsString('customer/party', $logged, 'the refusals were logged');
+        $this->assertStringNotContainsString($token, $logged);
     }
 }

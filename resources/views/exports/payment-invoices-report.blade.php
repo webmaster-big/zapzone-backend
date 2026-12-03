@@ -207,7 +207,7 @@
                     @endif
                 </td>
                 <td class="center"><span class="status status-{{ $payment->status }}">{{ $payment->status }}</span></td>
-                <td class="right">${{ number_format($payment->amount, 2) }}</td>
+                <td class="right">${{ number_format((float) $payment->amount + (float) ($payment->booking_fee ?? 0), 2) }}@if((float) ($payment->booking_fee ?? 0) > 0)<div style="font-size: 7px; color: #6b7280;">incl. ${{ number_format((float) $payment->booking_fee, 2) }} booking fee</div>@endif</td>
             </tr>
             @empty
             <tr>

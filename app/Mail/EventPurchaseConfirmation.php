@@ -25,6 +25,7 @@ class EventPurchaseConfirmation extends Mailable
             ->view('emails.event-purchase-confirmation')
             ->with([
                 'purchase' => $this->purchase,
+                'bookingFee' => \App\Support\BookingFee::netForPayable(\App\Models\Payment::TYPE_EVENT_PURCHASE, $this->purchase->id),
             ]);
 
         return $this;

@@ -32,6 +32,7 @@ class Cors
         // Shared staff terminals identify themselves with this.
         'X-Staff-Terminal',
         'X-Staff-Elevation',
+        'X-Party-Key',
     ];
 
     public function handle(Request $request, Closure $next): Response

@@ -4,7 +4,9 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Company;
+use App\Models\Location;
 use App\Models\SmsNotification;
+use App\Services\SmsNotificationService;
 use App\Services\SmsService;
 use Database\Seeders\DefaultSmsNotificationSeeder;
 use Illuminate\Http\JsonResponse;
@@ -14,6 +16,8 @@ use Illuminate\Validation\Rule;
 
 class SmsNotificationController extends Controller
 {
+    use \App\Http\Traits\ScopesByAuthUser;
+
     public function index(Request $request): JsonResponse
     {
         $user = Auth::user();
@@ -56,7 +60,7 @@ class SmsNotificationController extends Controller
         $notifications->getCollection()->transform(function ($n) {
             $body = $n->getEffectiveBody();
             $n->effective_body = $body;
-            $n->is_body_customized = $n->is_default ? $n->isBodyCustomized() : false;
+            $n->is_body_customized = $n->isBodyCustomized();
             $n->character_count = mb_strlen($body);
             $n->segment_count = SmsNotification::segmentCount($body);
             return $n;
@@ -65,9 +69,26 @@ class SmsNotificationController extends Controller
         return response()->json(['success' => true, 'data' => $notifications]);
     }
 
+    private function denyOtherLocation(SmsNotification $smsNotification)
+    {
+        if ($smsNotification->location_id === null) {
+            return null;
+        }
+
+        return $this->denyStaffElsewhere((int) $smsNotification->location_id, 'text message');
+    }
+
+    private function companyLocationRule(): array
+    {
+        return ['nullable', Rule::exists('locations', 'id')->where('company_id', Auth::user()->company_id)];
+    }
+
     public function show(SmsNotification $smsNotification): JsonResponse
     {
         $this->authorizeCompany($smsNotification);
+        if ($denied = $this->denyOtherLocation($smsNotification)) {
+            return $denied;
+        }
         $smsNotification->load(['company', 'location']);
         $body = $smsNotification->getEffectiveBody();
         $smsNotification->effective_body = $body;
@@ -92,10 +113,18 @@ class SmsNotificationController extends Controller
             'custom_phones' => 'nullable|array',
             'custom_phones.*' => 'string|max:32',
             'is_active' => 'boolean',
-            'location_id' => 'nullable|exists:locations,id',
+            'location_id' => $this->companyLocationRule(),
             'send_before_hours' => 'nullable|integer|min:1',
             'send_after_hours' => 'nullable|integer|min:1',
         ]);
+
+        if (! empty($validated['location_id']) && ($denied = $this->denyStaffElsewhere((int) $validated['location_id'], 'location'))) {
+            return $denied;
+        }
+
+        if ($problems = SmsNotification::bodyProblems($validated['trigger_type'], $validated['body'])) {
+            return $this->bodyRefused($problems);
+        }
 
         $validated['company_id'] = Auth::user()->company_id;
         $validated['is_default'] = false;
@@ -108,6 +137,9 @@ class SmsNotificationController extends Controller
     public function update(Request $request, SmsNotification $smsNotification): JsonResponse
     {
         $this->authorizeCompany($smsNotification);
+        if ($denied = $this->denyOtherLocation($smsNotification)) {
+            return $denied;
+        }
 
         $validated = $request->validate([
             'name' => 'sometimes|string|max:255',
@@ -122,26 +154,42 @@ class SmsNotificationController extends Controller
             'custom_phones' => 'nullable|array',
             'custom_phones.*' => 'string|max:32',
             'is_active' => 'boolean',
-            'location_id' => 'nullable|exists:locations,id',
+            'location_id' => $this->companyLocationRule(),
             'send_before_hours' => 'nullable|integer|min:1',
             'send_after_hours' => 'nullable|integer|min:1',
         ]);
 
         // Defaults: only the editable fields may change; identity stays locked.
-        if ($smsNotification->is_default) {
+        if ($smsNotification->is_default || $smsNotification->default_key !== null) {
             $validated = array_intersect_key($validated, array_flip([
                 'body', 'recipient_types', 'custom_phones', 'is_active', 'send_before_hours', 'send_after_hours',
             ]));
         }
 
+        if (array_key_exists('location_id', $validated) && $validated['location_id'] !== null
+            && ($denied = $this->denyStaffElsewhere((int) $validated['location_id'], 'location'))) {
+            return $denied;
+        }
+
+        if (array_key_exists('body', $validated) || array_key_exists('trigger_type', $validated)) {
+            $effectiveBody = (array_key_exists('body', $validated) ? $validated['body'] : $smsNotification->body) ?? $smsNotification->default_body ?? '';
+
+            if ($problems = SmsNotification::bodyProblems($validated['trigger_type'] ?? $smsNotification->trigger_type, $effectiveBody)) {
+                return $this->bodyRefused($problems);
+            }
+        }
+
         $smsNotification->update($validated);
 
-        return response()->json(['success' => true, 'data' => $smsNotification->fresh()]);
+        return response()->json(['success' => true, 'data' => $smsNotification->fresh(['location'])]);
     }
 
     public function destroy(SmsNotification $smsNotification): JsonResponse
     {
         $this->authorizeCompany($smsNotification);
+        if ($denied = $this->denyOtherLocation($smsNotification)) {
+            return $denied;
+        }
 
         if ($smsNotification->is_default) {
             return response()->json([
@@ -158,6 +206,9 @@ class SmsNotificationController extends Controller
     public function toggleStatus(SmsNotification $smsNotification): JsonResponse
     {
         $this->authorizeCompany($smsNotification);
+        if ($denied = $this->denyOtherLocation($smsNotification)) {
+            return $denied;
+        }
         $smsNotification->update(['is_active' => !$smsNotification->is_active]);
 
         return response()->json(['success' => true, 'data' => $smsNotification]);
@@ -166,8 +217,11 @@ class SmsNotificationController extends Controller
     public function resetDefault(SmsNotification $smsNotification): JsonResponse
     {
         $this->authorizeCompany($smsNotification);
+        if ($denied = $this->denyOtherLocation($smsNotification)) {
+            return $denied;
+        }
 
-        if (!$smsNotification->is_default) {
+        if (! $smsNotification->is_default && ($smsNotification->default_key === null || $smsNotification->default_body === null)) {
             return response()->json(['success' => false, 'message' => 'Only default notifications can be reset.'], 422);
         }
 
@@ -179,6 +233,9 @@ class SmsNotificationController extends Controller
     public function sendTest(Request $request, SmsNotification $smsNotification): JsonResponse
     {
         $this->authorizeCompany($smsNotification);
+        if ($denied = $this->denyOtherLocation($smsNotification)) {
+            return $denied;
+        }
 
         $validated = $request->validate([
             'phone' => 'required|string|max:32',
@@ -217,6 +274,9 @@ class SmsNotificationController extends Controller
     public function logs(SmsNotification $smsNotification): JsonResponse
     {
         $this->authorizeCompany($smsNotification);
+        if ($denied = $this->denyOtherLocation($smsNotification)) {
+            return $denied;
+        }
 
         return response()->json([
             'success' => true,
@@ -233,8 +293,91 @@ class SmsNotificationController extends Controller
                 'entity_types' => SmsNotification::getEntityTypes(),
                 'recipient_types' => SmsNotification::getRecipientTypes(),
                 'sms_configured' => SmsService::isConfigured(),
+                'locations' => Location::query()
+                    ->where('company_id', Auth::user()->company_id)
+                    ->whereIn('id', $this->staffLocationIds())
+                    ->orderBy('name')
+                    ->get(['id', 'name']),
             ],
         ]);
+    }
+
+    public function preview(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'trigger_type' => ['required', Rule::in(array_keys(SmsNotification::getAllTriggerTypes()))],
+            'body' => 'nullable|string|max:2000',
+        ]);
+
+        $body = (string) ($validated['body'] ?? '');
+        $message = app(SmsNotificationService::class)->render($body, $this->sampleVariables());
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'message' => $message,
+                'characters' => mb_strlen($message),
+                'segments' => SmsNotification::segmentCount($message),
+                'unicode' => (bool) preg_match('/[^\x00-\x7F]/', $message),
+                'problems' => SmsNotification::bodyProblems($validated['trigger_type'], $body),
+            ],
+        ]);
+    }
+
+    public function createLocationVersion(Request $request, SmsNotification $smsNotification): JsonResponse
+    {
+        $this->authorizeCompany($smsNotification);
+
+        $validated = $request->validate([
+            'location_id' => ['required', 'integer', Rule::exists('locations', 'id')->where('company_id', $smsNotification->company_id)],
+        ]);
+
+        if ($smsNotification->location_id !== null || $smsNotification->entity_type !== SmsNotification::ENTITY_WAIVER || ! $smsNotification->default_key) {
+            return response()->json(['success' => false, 'message' => 'Only a company-wide waiver text can have location versions.'], 422);
+        }
+
+        if ($denied = $this->denyStaffElsewhere((int) $validated['location_id'], 'location')) {
+            return $denied;
+        }
+
+        $taken = SmsNotification::where('company_id', $smsNotification->company_id)
+            ->where('default_key', $smsNotification->default_key)
+            ->where('location_id', $validated['location_id'])
+            ->exists();
+
+        if ($taken) {
+            return response()->json(['success' => false, 'message' => 'This location already has its own version of this text.'], 409);
+        }
+
+        $version = SmsNotification::create([
+            'company_id' => $smsNotification->company_id,
+            'location_id' => (int) $validated['location_id'],
+            'name' => $smsNotification->name,
+            'description' => $smsNotification->description,
+            'trigger_type' => $smsNotification->trigger_type,
+            'entity_type' => $smsNotification->entity_type,
+            'entity_ids' => $smsNotification->entity_ids,
+            'body' => $smsNotification->getEffectiveBody(),
+            'default_body' => $smsNotification->default_body,
+            'default_key' => $smsNotification->default_key,
+            'recipient_types' => $smsNotification->recipient_types,
+            'custom_phones' => $smsNotification->custom_phones,
+            'send_before_hours' => $smsNotification->send_before_hours,
+            'send_after_hours' => $smsNotification->send_after_hours,
+            'is_default' => false,
+            'is_active' => true,
+        ]);
+
+        return response()->json(['success' => true, 'data' => $version->fresh(['location'])], 201);
+    }
+
+    protected function bodyRefused(array $problems): JsonResponse
+    {
+        return response()->json([
+            'success' => false,
+            'message' => implode(' ', $problems),
+            'errors' => ['body' => $problems],
+        ], 422);
     }
 
     public function seedDefaults(): JsonResponse
@@ -256,6 +399,8 @@ class SmsNotificationController extends Controller
 
     protected function sampleVariables(): array
     {
+        $site = rtrim((string) config('app.frontend_url', config('app.url', '')), '/');
+
         return [
             'company_name' => 'Zap Zone',
             'customer_name' => 'Jane Doe',
@@ -284,6 +429,14 @@ class SmsNotificationController extends Controller
             'purchase_total' => '$80.00',
             'payment_amount' => '$80.00',
             'payment_reference' => 'BK-100245',
+            'waiver_link' => $site . '/waiver/sample',
+            'waiver_line' => \App\Services\EmailNotificationService::waiverLine($site . '/waiver/sample'),
+            'guest_first_name' => 'Sam',
+            'host_name' => 'Jane Doe',
+            'rsvp_url' => $site . '/rsvp/sample',
+            'item_name' => 'Ultimate Party Package',
+            'concern_message' => 'Do you have anything on Saturday afternoon for 12 kids?',
+            'what_they_wanted' => 'A party for 12 on Saturday afternoon',
         ];
     }
 }

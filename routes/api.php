@@ -239,6 +239,7 @@ Route::post('special-pricings/check-date', [SpecialPricingController::class, 'ch
 Route::get('special-pricings/upcoming-dates', [SpecialPricingController::class, 'getUpcomingDates']); // include
 Route::get('special-pricings/deals', [SpecialPricingController::class, 'deals']); // include
 Route::get('fee-supports/for-entity', [FeeSupportController::class, 'getForEntity']); // include
+Route::get('booking-fee', [\App\Http\Controllers\Api\BookingFeeController::class, 'show']);
 
 Route::post('promos/validate-code', [PromoController::class, 'validateByCode'])->middleware('throttle:discount-code-validate'); // include
 Route::post('gift-cards/validate-code', [GiftCardController::class, 'validateByCode'])->middleware('throttle:discount-code-validate'); // include
@@ -260,6 +261,11 @@ Route::prefix('staff-pin')->group(function () {
     Route::post('unlock', [\App\Http\Controllers\Api\StaffPinController::class, 'unlock'])
         ->middleware(['staff.terminal', 'throttle:staff-pin-unlock']);
 });
+
+Route::get('customer/party/{booking}', [PartyOrganizerController::class, 'show'])->middleware('throttle:party-organizer');
+Route::post('customer/party/{booking}/guests', [PartyOrganizerController::class, 'addGuests'])->middleware('throttle:party-organizer-add');
+Route::post('customer/party/{booking}/guests/{recipientId}/resend', [PartyOrganizerController::class, 'resend'])->middleware('throttle:party-organizer-send')->whereNumber('recipientId');
+Route::patch('customer/party/{booking}/guests/{recipientId}', [PartyOrganizerController::class, 'update'])->middleware('throttle:party-organizer-send')->whereNumber('recipientId');
 
 Route::middleware('auth:sanctum')->group(function () {
     Route::get('/user', function (Request $request) {
@@ -333,6 +339,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('accounting-analytics/report', [AccountingAnalyticsController::class, 'getReport'])->middleware('staff');
     Route::get('accounting-analytics/summary-trend', [AccountingAnalyticsController::class, 'getSummaryTrend'])->middleware('staff');
     Route::get('accounting-analytics/export', [AccountingAnalyticsController::class, 'exportReport'])->middleware('staff');
+    Route::get('accounting-analytics/card-detail', [AccountingAnalyticsController::class, 'getCardDetail'])->middleware('staff');
+    Route::get('accounting-analytics/card-preferences', [AccountingAnalyticsController::class, 'getCardPreferences'])->middleware('staff');
+    Route::put('accounting-analytics/card-preferences', [AccountingAnalyticsController::class, 'saveCardPreferences'])->middleware('staff');
 
     Route::middleware('staff')->group(function () {
         Route::get('page-analytics/overview',          [PageAnalyticsController::class, 'overview']);
@@ -612,11 +621,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('bookings/{booking}/invitations/{invitation}', [BookingInvitationController::class, 'destroy']);
     Route::get('bookings/{booking}/invitation-preview', [BookingInvitationController::class, 'preview']);
 
-    Route::get('customer/party/{booking}', [PartyOrganizerController::class, 'show'])->middleware('throttle:party-organizer');
-    Route::post('customer/party/{booking}/guests', [PartyOrganizerController::class, 'addGuests'])->middleware('throttle:party-organizer-add');
-    Route::post('customer/party/{booking}/guests/{recipientId}/resend', [PartyOrganizerController::class, 'resend'])->middleware('throttle:party-organizer-send')->whereNumber('recipientId');
-    Route::patch('customer/party/{booking}/guests/{recipientId}', [PartyOrganizerController::class, 'update'])->middleware('throttle:party-organizer-send')->whereNumber('recipientId');
-
     Route::get('payments/invoices/report', [PaymentController::class, 'invoicesReport'])->middleware('staff');
     Route::get('payments/invoices/export', [PaymentController::class, 'invoicesExport'])->middleware('staff');
     Route::get('payments/package-invoices/export', [PaymentController::class, 'packageInvoicesExport'])->middleware('staff');
@@ -744,6 +748,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/', [SmsNotificationController::class, 'store']);
         Route::get('/options', [SmsNotificationController::class, 'options']);
         Route::post('/seed-defaults', [SmsNotificationController::class, 'seedDefaults']);
+        Route::post('/preview', [SmsNotificationController::class, 'preview']);
+        Route::post('/{smsNotification}/location-versions', [SmsNotificationController::class, 'createLocationVersion']);
         Route::get('/{smsNotification}', [SmsNotificationController::class, 'show']);
         Route::put('/{smsNotification}', [SmsNotificationController::class, 'update']);
         Route::delete('/{smsNotification}', [SmsNotificationController::class, 'destroy']);

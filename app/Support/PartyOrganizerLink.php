@@ -6,9 +6,13 @@ use App\Models\Booking;
 use App\Models\Customer;
 use App\Models\WaiverTemplate;
 use App\Services\WaiverService;
+use Carbon\Carbon;
+use Illuminate\Http\Request;
 
 class PartyOrganizerLink
 {
+    public const HEADER = 'X-Party-Key';
+
     public static function organizerEmail(Booking $booking): string
     {
         $booking->loadMissing('customer');
@@ -32,7 +36,28 @@ class PartyOrganizerLink
         $link = rtrim((string) config('app.frontend_url', config('app.url', '')), '/') . '/customer/party/' . $booking->id;
         $token = self::token($booking);
 
-        return $token !== '' ? $link . '?k=' . $token : $link;
+        return $token !== '' ? $link . '#k=' . $token : $link;
+    }
+
+    public static function presentedKey(Request $request): mixed
+    {
+        $header = $request->header(self::HEADER);
+
+        return is_string($header) && $header !== '' ? $header : $request->query('k');
+    }
+
+    public static function opens(mixed $given, Booking $booking): bool
+    {
+        $expected = self::token($booking);
+
+        return is_string($given) && $given !== '' && $expected !== '' && hash_equals($expected, $given);
+    }
+
+    public static function stillOpen(Booking $booking): bool
+    {
+        $booking->loadMissing('location');
+
+        return OperatingDay::localNow($booking->location)->toDateString() <= Carbon::parse($booking->booking_date)->toDateString();
     }
 
     public static function template(Booking $booking): ?WaiverTemplate

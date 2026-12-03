@@ -308,6 +308,16 @@
                         <span class="total-label">Paid</span>
                         <span class="total-value total-paid">${{ number_format($payment->amount, 2) }}</span>
                     </div>
+                    @if((float) ($payment->booking_fee ?? 0) > 0)
+                    <div class="total-line">
+                        <span class="total-label">Booking fee</span>
+                        <span class="total-value">${{ number_format((float) $payment->booking_fee, 2) }}</span>
+                    </div>
+                    <div class="total-line">
+                        <span class="total-label">{{ $payment->status === 'refunded' ? 'Refunded to card' : ($payment->status === 'voided' ? 'Voided on card' : 'Charged to card') }}</span>
+                        <span class="total-value">${{ number_format((float) $payment->amount + (float) $payment->booking_fee, 2) }}</span>
+                    </div>
+                    @endif
                     @php $balance = $payable->total_amount - ($payable->amount_paid ?? $payment->amount); @endphp
                     @if($balance > 0)
                     <div class="total-line">
@@ -374,6 +384,9 @@
             <div class="payment-summary">
                 <div class="payment-label">Amount Paid</div>
                 <div class="payment-amount">${{ number_format($payment->amount, 2) }}</div>
+                @if((float) ($payment->booking_fee ?? 0) > 0)
+                <div class="payment-label">Booking fee ${{ number_format((float) $payment->booking_fee, 2) }} &middot; {{ $payment->status === 'refunded' ? 'refunded to card' : ($payment->status === 'voided' ? 'voided on card' : 'charged to card') }} ${{ number_format((float) $payment->amount + (float) $payment->booking_fee, 2) }}</div>
+                @endif
             </div>
 
         @elseif($payable && $payment->payable_type === 'event_purchase')
@@ -467,6 +480,16 @@
                         <span class="total-label">Paid</span>
                         <span class="total-value total-paid">${{ number_format($payment->amount, 2) }}</span>
                     </div>
+                    @if((float) ($payment->booking_fee ?? 0) > 0)
+                    <div class="total-line">
+                        <span class="total-label">Booking fee</span>
+                        <span class="total-value">${{ number_format((float) $payment->booking_fee, 2) }}</span>
+                    </div>
+                    <div class="total-line">
+                        <span class="total-label">{{ $payment->status === 'refunded' ? 'Refunded to card' : ($payment->status === 'voided' ? 'Voided on card' : 'Charged to card') }}</span>
+                        <span class="total-value">${{ number_format((float) $payment->amount + (float) $payment->booking_fee, 2) }}</span>
+                    </div>
+                    @endif
                     @php $balance = $payable->total_amount - ($payable->amount_paid ?? $payment->amount); @endphp
                     @if($balance > 0)
                     <div class="total-line">
@@ -519,6 +542,9 @@
             <div class="payment-summary">
                 <div class="payment-label">Total Amount</div>
                 <div class="payment-amount">${{ number_format($payment->amount, 2) }}</div>
+                @if((float) ($payment->booking_fee ?? 0) > 0)
+                <div class="payment-label">Booking fee ${{ number_format((float) $payment->booking_fee, 2) }} &middot; {{ $payment->status === 'refunded' ? 'refunded to card' : ($payment->status === 'voided' ? 'voided on card' : 'charged to card') }} ${{ number_format((float) $payment->amount + (float) $payment->booking_fee, 2) }}</div>
+                @endif
             </div>
         @endif
 

@@ -328,6 +328,23 @@
                                 </tr>
                             </table>
 
+                            @if(($bookingFee ?? 0) > 0)
+                            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 20px 0;">
+                                <tr>
+                                    <td style="padding: 4px 0; font-size: 14px; color: #6b7280;">Booking fee</td>
+                                    <td align="right" style="padding: 4px 0; font-size: 14px; color: #111827;">${{ number_format($bookingFee, 2) }}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 4px 0; font-size: 14px; color: #6b7280;">Total with booking fee</td>
+                                    <td align="right" style="padding: 4px 0; font-size: 14px; color: #111827;">${{ number_format((float) $purchase->total_amount + $bookingFee, 2) }}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 4px 0; font-size: 14px; color: #6b7280;">Amount paid (incl. booking fee)</td>
+                                    <td align="right" style="padding: 4px 0; font-size: 14px; font-weight: 600; color: #111827;">${{ number_format((float) $purchase->amount_paid + $bookingFee, 2) }}</td>
+                                </tr>
+                            </table>
+                            @endif
+
                             <!-- Location Information -->
                             @if($purchase->attraction && $purchase->attraction->location)
                             <h3 style="margin: 24px 0 12px 0; padding: 0; font-size: 16px; font-weight: 600; color: #111827;">Location Details</h3>

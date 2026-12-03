@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Support\BookingFee;
 use App\Support\CardBrand;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\RecordsPageAnalytics;
@@ -895,6 +896,24 @@ class PaymentController extends Controller
             ], 400);
         }
 
+        $refundFee = 0.0;
+
+        if ((float) ($payment->booking_fee ?? 0) > 0) {
+            $feeAlreadyRefunded = (float) Payment::where('status', 'refunded')
+                ->where('notes', 'like', '%Refund from Payment #' . $payment->id . ' %')
+                ->sum('booking_fee');
+
+            $refundFee = BookingFee::refundShareCents(
+                BookingFee::toCents($payment->amount),
+                BookingFee::toCents($payment->booking_fee),
+                BookingFee::toCents($totalAlreadyRefunded),
+                BookingFee::toCents($feeAlreadyRefunded),
+                BookingFee::toCents($refundAmount)
+            ) / 100;
+        }
+
+        $cardRefundAmount = $refundFee > 0 ? round((float) $refundAmount + $refundFee, 2) : $refundAmount;
+
         $giftCardHold = $this->holdGiftCardValue($payment, (float) $refundAmount);
 
         if ($giftCardHold instanceof JsonResponse) {
@@ -989,7 +1008,7 @@ class PaymentController extends Controller
 
             $transactionRequestType = new AnetAPI\TransactionRequestType();
             $transactionRequestType->setTransactionType('refundTransaction');
-            $transactionRequestType->setAmount($refundAmount);
+            $transactionRequestType->setAmount($cardRefundAmount);
             $transactionRequestType->setPayment($paymentType);
             $transactionRequestType->setRefTransId($payment->transaction_id);
 
@@ -998,7 +1017,7 @@ class PaymentController extends Controller
             $apiRequest->setTransactionRequest($transactionRequestType);
 
             $controller = new AnetController\CreateTransactionController($apiRequest);
-            $response = $controller->executeWithApiResponse($environment);
+            $response = app(AuthorizeNetGateway::class)->execute($controller, $environment);
 
             if ($response != null && $response->getMessages()->getResultCode() == 'Ok') {
                 $tresponse = $response->getTransactionResponse();
@@ -1016,6 +1035,7 @@ class PaymentController extends Controller
                         'recorded_by' => \App\Support\StaffActor::id(),
                         'transaction_id' => $refundTransactionId,
                         'amount' => $refundAmount,
+                        'booking_fee' => $refundFee,
                         'currency' => $payment->currency ?? 'USD',
                         'method' => 'authorize.net',
                         'status' => 'refunded',
@@ -1027,7 +1047,7 @@ class PaymentController extends Controller
                     ]);
 
                     $payment->update([
-                        'notes' => trim(($payment->notes ?? '') . "\nRefund of $" . number_format($refundAmount, 2) . " issued → Refund Payment #{$refundPayment->id} (TXN: {$refundTransactionId})"),
+                        'notes' => trim(($payment->notes ?? '') . "\nRefund of " . BookingFee::describe($refundAmount, $refundFee) . " issued → Refund Payment #{$refundPayment->id} (TXN: {$refundTransactionId})"),
                     ]);
 
                     $this->recordConversion(
@@ -1043,6 +1063,8 @@ class PaymentController extends Controller
                         'refund_payment_id' => $refundPayment->id,
                         'refund_transaction_id' => $refundTransactionId,
                         'refund_amount' => $refundAmount,
+                        'booking_fee_refunded' => $refundFee,
+                        'card_refund_amount' => (float) $cardRefundAmount,
                         'original_amount' => $payment->amount,
                         'total_refunded' => $totalAlreadyRefunded + $refundAmount,
                         'is_full_refund' => $isFullRefund,
@@ -1056,7 +1078,7 @@ class PaymentController extends Controller
                             'type' => 'payment',
                             'priority' => 'high',
                             'title' => $isFullRefund ? 'Payment Refunded' : 'Partial Refund Processed',
-                            'message' => "A refund of $" . number_format($refundAmount, 2) . " has been processed for your payment.",
+                            'message' => 'A refund of ' . BookingFee::describe($refundAmount, $refundFee) . ' has been processed for your payment.',
                             'status' => 'unread',
                             'action_url' => "/payments/{$refundPayment->id}",
                             'action_text' => 'View Refund',
@@ -1080,7 +1102,7 @@ class PaymentController extends Controller
                             'priority' => 'high',
                             'user_id' => auth()->id(),
                             'title' => $isFullRefund ? 'Payment Refunded' : 'Partial Refund Processed',
-                            'message' => "Refund of $" . number_format($refundAmount, 2) . " for Payment #{$payment->id} (TXN: {$payment->transaction_id}). Refund Payment #{$refundPayment->id}",
+                            'message' => 'Refund of ' . BookingFee::describe($refundAmount, $refundFee) . " for Payment #{$payment->id} (TXN: {$payment->transaction_id}). Refund Payment #{$refundPayment->id}",
                             'status' => 'unread',
                             'action_url' => "/payments/{$refundPayment->id}",
                             'action_text' => 'View Refund',
@@ -1105,7 +1127,7 @@ class PaymentController extends Controller
                     ActivityLog::log(
                         action: $isFullRefund ? 'Payment Refunded' : 'Payment Partially Refunded',
                         category: 'create',
-                        description: "Refund of $" . number_format($refundAmount, 2) . " processed via Authorize.Net for {$customerName}. Refund Payment #{$refundPayment->id}",
+                        description: 'Refund of ' . BookingFee::describe($refundAmount, $refundFee) . " processed via Authorize.Net for {$customerName}. Refund Payment #{$refundPayment->id}",
                         userId: auth()->id(),
                         locationId: $payment->location_id,
                         entityType: 'payment',
@@ -1120,6 +1142,7 @@ class PaymentController extends Controller
                             'payment_details' => [
                                 'original_amount' => $payment->amount,
                                 'refund_amount' => $refundAmount,
+                                'booking_fee_refunded' => $refundFee,
                                 'total_refunded' => $totalAlreadyRefunded + $refundAmount,
                                 'remaining_balance' => $maxRefundable - $refundAmount,
                                 'is_full_refund' => $isFullRefund,
@@ -1255,6 +1278,8 @@ class PaymentController extends Controller
                         ],
                         'refund_transaction_id' => $refundTransactionId,
                         'refund_amount' => $refundAmount,
+                        'booking_fee_refunded' => $refundFee,
+                        'card_refund_amount' => (float) $cardRefundAmount,
                         'total_refunded' => $totalAlreadyRefunded + $refundAmount,
                         'remaining_balance' => $maxRefundable - $refundAmount,
                         'is_full_refund' => $isFullRefund,
@@ -1327,7 +1352,7 @@ class PaymentController extends Controller
                     $voidApiRequest->setTransactionRequest($voidTransactionRequestType);
 
                     $voidController = new AnetController\CreateTransactionController($voidApiRequest);
-                    $voidResponse = $voidController->executeWithApiResponse($environment);
+                    $voidResponse = app(AuthorizeNetGateway::class)->execute($voidController, $environment);
 
                     if ($voidResponse != null && $voidResponse->getMessages()->getResultCode() == 'Ok') {
                         $voidTresponse = $voidResponse->getTransactionResponse();
@@ -1351,6 +1376,7 @@ class PaymentController extends Controller
                                 'recorded_by' => \App\Support\StaffActor::id(),
                                 'transaction_id' => 'VOID-' . $payment->transaction_id,
                                 'amount' => $payment->amount,
+                                'booking_fee' => (float) ($payment->booking_fee ?? 0),
                                 'currency' => $payment->currency ?? 'USD',
                                 'method' => 'authorize.net',
                                 'status' => 'voided',
@@ -1425,6 +1451,7 @@ class PaymentController extends Controller
                                     'void_payment' => $voidPayment->fresh(),
                                 ],
                                 'void_amount' => $payment->amount,
+                                'booking_fee_voided' => (float) ($payment->booking_fee ?? 0),
                                 'was_void_fallback' => true,
                                 'payable_cancelled' => $payable !== null && $payable->status === 'cancelled',
                                 'payable' => $payable?->fresh(),
@@ -1857,7 +1884,7 @@ class PaymentController extends Controller
             $apiRequest->setTransactionRequest($transactionRequestType);
 
             $controller = new AnetController\CreateTransactionController($apiRequest);
-            $response = $controller->executeWithApiResponse($environment);
+            $response = app(AuthorizeNetGateway::class)->execute($controller, $environment);
 
             if ($response != null && $response->getMessages()->getResultCode() == 'Ok') {
                 $tresponse = $response->getTransactionResponse();
@@ -1866,6 +1893,7 @@ class PaymentController extends Controller
                     $giftCardSettled = true;
                     $previousStatus = $payment->status;
                     $voidAmount = $payment->amount;
+                    $voidFee = (float) ($payment->booking_fee ?? 0);
 
                     $payment->update([
                         'status' => 'voided',
@@ -1880,6 +1908,7 @@ class PaymentController extends Controller
                         'recorded_by' => \App\Support\StaffActor::id(),
                         'transaction_id' => 'VOID-' . $payment->transaction_id,
                         'amount' => $voidAmount,
+                        'booking_fee' => $voidFee,
                         'currency' => $payment->currency ?? 'USD',
                         'method' => 'authorize.net',
                         'status' => 'voided',
@@ -1908,7 +1937,7 @@ class PaymentController extends Controller
                             'type' => 'payment',
                             'priority' => 'high',
                             'title' => 'Payment Voided',
-                            'message' => "Your payment of $" . number_format($voidAmount, 2) . " has been voided.",
+                            'message' => 'Your payment of ' . BookingFee::describe($voidAmount, $voidFee) . ' has been voided.',
                             'status' => 'unread',
                             'action_url' => "/payments/{$voidPayment->id}",
                             'action_text' => 'View Details',
@@ -1929,7 +1958,7 @@ class PaymentController extends Controller
                             'priority' => 'high',
                             'user_id' => auth()->id(),
                             'title' => 'Payment Voided',
-                            'message' => "Payment #{$payment->id} of $" . number_format($voidAmount, 2) . " has been voided. Void Payment #{$voidPayment->id}",
+                            'message' => "Payment #{$payment->id} of " . BookingFee::describe($voidAmount, $voidFee) . " has been voided. Void Payment #{$voidPayment->id}",
                             'status' => 'unread',
                             'action_url' => "/payments/{$voidPayment->id}",
                             'action_text' => 'View Details',
@@ -1951,7 +1980,7 @@ class PaymentController extends Controller
                     ActivityLog::log(
                         action: 'Payment Voided',
                         category: 'create',
-                        description: "Payment #{$payment->id} of $" . number_format($voidAmount, 2) . " voided via Authorize.Net for {$customerName}. Void Payment #{$voidPayment->id}",
+                        description: "Payment #{$payment->id} of " . BookingFee::describe($voidAmount, $voidFee) . " voided via Authorize.Net for {$customerName}. Void Payment #{$voidPayment->id}",
                         userId: auth()->id(),
                         locationId: $payment->location_id,
                         entityType: 'payment',
@@ -2075,6 +2104,7 @@ class PaymentController extends Controller
                             'void_payment' => $voidPayment->fresh(),
                         ],
                         'void_amount' => $voidAmount,
+                        'booking_fee_voided' => $voidFee,
                         'payable_cancelled' => true,
                         'payable' => $payable?->fresh(),
                     ]);
@@ -2189,6 +2219,7 @@ class PaymentController extends Controller
             'payable_type' => ['nullable', Rule::in([Payment::TYPE_BOOKING, Payment::TYPE_ATTRACTION_PURCHASE, Payment::TYPE_EVENT_PURCHASE, Payment::TYPE_TICKET_ORDER])],
             'send_email' => 'nullable|boolean',
             'qr_code' => 'nullable|string', // Base64 encoded QR code for email attachment
+            'booking_fee' => 'nullable|numeric|min:0|max:100000',
         ]);
 
         if (! $payerIsStaff) {
@@ -2247,6 +2278,8 @@ class PaymentController extends Controller
         $recordedPayment = null;
         $staffPayer = app(\App\Services\AddOnRuleService::class)->isStaff($request->user('sanctum'));
         $freshOnlineCheckout = false;
+        $bookingFee = 0.0;
+        $chargeAmount = $request->amount;
 
         try {
             if ($request->payable_id && $request->payable_type) {
@@ -2350,6 +2383,21 @@ class PaymentController extends Controller
                     }
                 }
 
+                if (! $staffPayer && in_array((string) $request->payable_type, BookingFee::PAYABLE_TYPES, true)) {
+                    $feePercent = BookingFee::percentFor(Location::find($payableLocationId ?? $request->location_id));
+
+                    if ((float) $feePercent > 0) {
+                        $bookingFee = BookingFee::cents(
+                            BookingFee::baseCents(
+                                BookingFee::toCents($request->amount),
+                                BookingFee::preFeeTotalCents($duePayable->total_amount, $duePayable->applied_fees ?? null),
+                                BookingFee::toCents($settled)
+                            ),
+                            $feePercent
+                        ) / 100;
+                    }
+                }
+
                 $existingPayment = Payment::where('payable_id', $request->payable_id)
                     ->where('payable_type', $request->payable_type)
                     ->where('amount', $request->amount)
@@ -2393,6 +2441,35 @@ class PaymentController extends Controller
                     ], 409);
                 }
             }
+
+            $shownFeeCents = BookingFee::toCents($request->input('booking_fee', 0));
+            $serverFeeCents = BookingFee::toCents($bookingFee);
+
+            if (abs($shownFeeCents - $serverFeeCents) > 1) {
+                Log::warning('BOOKING_FEE_CHANGED: the booking fee shown at checkout does not match the current fee, so the card was not charged', [
+                    'payable_type' => $request->payable_type,
+                    'payable_id' => $request->payable_id,
+                    'location_id' => $request->location_id,
+                    'amount' => (float) $request->amount,
+                    'shown_booking_fee' => $shownFeeCents / 100,
+                    'booking_fee' => $serverFeeCents / 100,
+                    'staff_payer' => $staffPayer,
+                ]);
+
+                if ($freshOnlineCheckout) {
+                    $this->forceDeletePayableOnFailure($request->payable_id ?? null, $request->payable_type ?? null, $request);
+                }
+
+                return response()->json([
+                    'success' => false,
+                    'message' => 'The booking fee changed while you were checking out, so your card was not charged. Please review the new total and try again.',
+                    'error_code' => 'BOOKING_FEE_CHANGED',
+                    'booking_fee' => $serverFeeCents / 100,
+                ], 422);
+            }
+
+            $bookingFee = min($shownFeeCents, $serverFeeCents) / 100;
+            $chargeAmount = $bookingFee > 0 ? round((float) $request->amount + $bookingFee, 2) : $request->amount;
 
             $account = AuthorizeNetAccount::where('location_id', $request->location_id)
                 ->where('is_active', true)
@@ -2447,7 +2524,7 @@ class PaymentController extends Controller
 
             $transactionRequestType = new AnetAPI\TransactionRequestType();
             $transactionRequestType->setTransactionType("authCaptureTransaction");
-            $transactionRequestType->setAmount($request->amount);
+            $transactionRequestType->setAmount($chargeAmount);
             $transactionRequestType->setPayment($paymentOne);
 
             if ($request->has('customer')) {
@@ -2563,8 +2640,8 @@ class PaymentController extends Controller
                         ], 400);
                     }
 
-                    if (! $gateway->isApproved($tresponse, (float) $request->amount)) {
-                        return $this->refuseUnapprovedCharge($request, $tresponse, $gateway, $merchantAuthentication, $environment);
+                    if (! $gateway->isApproved($tresponse, (float) $chargeAmount)) {
+                        return $this->refuseUnapprovedCharge($request, $tresponse, $gateway, $merchantAuthentication, $environment, (float) $chargeAmount);
                     }
 
                     $approvedTransactionId = (string) $transactionId;
@@ -2602,10 +2679,11 @@ class PaymentController extends Controller
                             $gateway->alertStaff(
                                 (int) $request->location_id,
                                 'Card payment needs action in Authorize.Net',
-                                "A card payment of $" . number_format((float) $request->amount, 2) . " (transaction {$transactionId}) was approved but failed the billing ZIP check, and it could not be voided automatically. The guest was told it did not go through, so void or refund it in Authorize.Net.",
+                                "A card payment of $" . number_format((float) $chargeAmount, 2) . " (transaction {$transactionId}) was approved but failed the billing ZIP check, and it could not be voided automatically. The guest was told it did not go through, so void or refund it in Authorize.Net.",
                                 [
                                     'transaction_id' => $transactionId,
-                                    'amount' => (float) $request->amount,
+                                    'amount' => (float) $chargeAmount,
+                                    'booking_fee' => $bookingFee,
                                     'payable_type' => $request->payable_type,
                                     'payable_id' => $request->payable_id,
                                     'guest_email' => $request->customer['email'] ?? null,
@@ -2650,10 +2728,11 @@ class PaymentController extends Controller
                             $gateway->alertStaff(
                                 (int) $request->location_id,
                                 'Card payment needs action in Authorize.Net',
-                                "A card payment of $" . number_format((float) $request->amount, 2) . " (transaction {$transactionId}) went through after its booking or purchase was removed, and it could not be voided automatically. The guest was told it did not go through, so void or refund it in Authorize.Net.",
+                                "A card payment of $" . number_format((float) $chargeAmount, 2) . " (transaction {$transactionId}) went through after its booking or purchase was removed, and it could not be voided automatically. The guest was told it did not go through, so void or refund it in Authorize.Net.",
                                 [
                                     'transaction_id' => $transactionId,
-                                    'amount' => (float) $request->amount,
+                                    'amount' => (float) $chargeAmount,
+                                    'booking_fee' => $bookingFee,
                                     'payable_type' => $request->payable_type,
                                     'payable_id' => $request->payable_id,
                                     'guest_email' => $request->customer['email'] ?? null,
@@ -2678,6 +2757,7 @@ class PaymentController extends Controller
                         'location_id' => $request->location_id,
                         'recorded_by' => $staffPayer ? $request->user('sanctum')?->id : null,
                         'amount' => $request->amount,
+                        'booking_fee' => $bookingFee,
                         'currency' => 'USD',
                         'method' => 'authorize.net',
                         'status' => 'completed',
@@ -2790,6 +2870,8 @@ class PaymentController extends Controller
                         'response_code' => $tresponse->getResponseCode(),
                         'auth_code' => $tresponse->getAuthCode(),
                         'amount' => $request->amount,
+                        'booking_fee' => $bookingFee,
+                        'charged_amount' => (float) $chargeAmount,
                         'location_id' => $request->location_id,
                         'avs_result_code' => $avsResultCode,
                         'cvv_result_code' => $cvvResultCode,
@@ -2806,7 +2888,7 @@ class PaymentController extends Controller
                             'type' => 'payment',
                             'priority' => 'medium',
                             'title' => 'Payment Successful',
-                            'message' => "Your payment of $" . number_format($payment->amount, 2) . " has been processed successfully via credit card.",
+                            'message' => 'Your payment of ' . BookingFee::describe($payment->amount, $bookingFee) . ' has been processed successfully via credit card.',
                             'status' => 'unread',
                             'action_url' => "/payments/{$payment->id}",
                             'action_text' => 'View Receipt',
@@ -2815,6 +2897,8 @@ class PaymentController extends Controller
                                 'transaction_id' => $transactionId,
                                 'auth_code' => $tresponse->getAuthCode(),
                                 'amount' => $payment->amount,
+                                'booking_fee' => $bookingFee,
+                                'charged_amount' => (float) $chargeAmount,
                                 'method' => 'card',
                             ],
                         ]);
@@ -2826,7 +2910,7 @@ class PaymentController extends Controller
                         'priority' => 'medium',
                         'user_id' => auth()->id(),
                         'title' => 'Online Payment Received',
-                        'message' => "Online payment of $" . number_format($payment->amount, 2) . " received via Authorize.Net. Auth Code: {$tresponse->getAuthCode()}",
+                        'message' => 'Online payment of ' . BookingFee::describe($payment->amount, $bookingFee) . " received via Authorize.Net. Auth Code: {$tresponse->getAuthCode()}",
                         'status' => 'unread',
                         'action_url' => "/payments/{$payment->id}",
                         'action_text' => 'View Payment',
@@ -2835,6 +2919,8 @@ class PaymentController extends Controller
                             'transaction_id' => $transactionId,
                             'auth_code' => $tresponse->getAuthCode(),
                             'amount' => $payment->amount,
+                            'booking_fee' => $bookingFee,
+                            'charged_amount' => (float) $chargeAmount,
                             'method' => 'card',
                             'customer_id' => $payment->customer_id,
                             'payable_id' => $payment->payable_id,
@@ -3052,7 +3138,7 @@ class PaymentController extends Controller
                                         'type' => 'payment',
                                         'priority' => 'medium',
                                         'title' => 'Attraction Purchase Confirmed',
-                                        'message' => "Your purchase of {$purchase->quantity} x {$purchase->attraction->name} has been confirmed. Total: $" . number_format($purchase->total_amount, 2),
+                                        'message' => "Your purchase of {$purchase->quantity} x {$purchase->attraction->name} has been confirmed. Total: " . BookingFee::describe($purchase->total_amount, $bookingFee),
                                         'status' => 'unread',
                                         'action_url' => "/attractions/purchases/{$purchase->id}",
                                         'action_text' => 'View Purchase',
@@ -3097,7 +3183,7 @@ class PaymentController extends Controller
                                         'type' => 'payment',
                                         'priority' => 'medium',
                                         'title' => 'Event Purchase Confirmed',
-                                        'message' => "Your purchase of {$eventPurchase->quantity} ticket(s) for {$eventPurchase->event->name} has been confirmed. Total: $" . number_format($eventPurchase->total_amount, 2),
+                                        'message' => "Your purchase of {$eventPurchase->quantity} ticket(s) for {$eventPurchase->event->name} has been confirmed. Total: " . BookingFee::describe($eventPurchase->total_amount, $bookingFee),
                                         'status' => 'unread',
                                         'action_url' => "/events/purchases/{$eventPurchase->id}",
                                         'action_text' => 'View Purchase',
@@ -3145,6 +3231,8 @@ class PaymentController extends Controller
                     return response()->json([
                         'success' => true,
                         'message' => 'Payment processed successfully',
+                        'booking_fee' => $bookingFee,
+                        'charged_amount' => (float) $chargeAmount,
                         'transaction_id' => $transactionId,
                         'auth_code' => $tresponse->getAuthCode(),
                         'avs_result_code' => $avsResultCode,
@@ -3223,7 +3311,7 @@ class PaymentController extends Controller
                     $gateway->alertStaff(
                         (int) $request->location_id,
                         'Card payment needs checking in Authorize.Net',
-                        "Authorize.Net did not answer a card payment of $" . number_format((float) $request->amount, 2)
+                        "Authorize.Net did not answer a card payment of $" . number_format((float) $chargeAmount, 2)
                             . ' for ' . trim(($request->customer['first_name'] ?? '') . ' ' . ($request->customer['last_name'] ?? '') . ' ' . ($request->customer['email'] ?? ''))
                             . ', so it was not booked. Check Authorize.Net for a charge with invoice ' . substr((string) $request->order_id, 0, 20) . ' and refund it if one went through.',
                         [
@@ -3295,7 +3383,7 @@ class PaymentController extends Controller
                     'voided' => $voided,
                     'payable_type' => $request->payable_type,
                     'payable_id' => $request->payable_id,
-                    'amount' => (float) $request->amount,
+                    'amount' => (float) $chargeAmount,
                     'location_id' => $request->location_id,
                 ]);
 
@@ -3303,10 +3391,10 @@ class PaymentController extends Controller
                     $gateway->alertStaff(
                         (int) $request->location_id,
                         'Card payment needs action in Authorize.Net',
-                        "A card payment of $" . number_format((float) $request->amount, 2) . " (transaction {$approvedTransactionId}) was approved but could not be saved, and it could not be voided automatically. The guest was told it did not go through, so void or refund it in Authorize.Net.",
+                        "A card payment of $" . number_format((float) $chargeAmount, 2) . " (transaction {$approvedTransactionId}) was approved but could not be saved, and it could not be voided automatically. The guest was told it did not go through, so void or refund it in Authorize.Net.",
                         [
                             'transaction_id' => $approvedTransactionId,
-                            'amount' => (float) $request->amount,
+                            'amount' => (float) $chargeAmount,
                             'payable_type' => $request->payable_type,
                             'payable_id' => $request->payable_id,
                             'guest_email' => $request->customer['email'] ?? null,
@@ -3352,7 +3440,7 @@ class PaymentController extends Controller
             && ! in_array((string) $payable->status, ['cancelled', 'refunded'], true);
     }
 
-    private function refuseUnapprovedCharge(Request $request, AnetAPI\TransactionResponseType $tresponse, AuthorizeNetGateway $gateway, AnetAPI\MerchantAuthenticationType $merchantAuthentication, string $environment): JsonResponse
+    private function refuseUnapprovedCharge(Request $request, AnetAPI\TransactionResponseType $tresponse, AuthorizeNetGateway $gateway, AnetAPI\MerchantAuthenticationType $merchantAuthentication, string $environment, float $chargedAmount): JsonResponse
     {
         $guest = trim(($request->customer['first_name'] ?? '') . ' ' . ($request->customer['last_name'] ?? ''));
 
@@ -3361,7 +3449,7 @@ class PaymentController extends Controller
             $environment,
             $tresponse,
             (int) $request->location_id,
-            (float) $request->amount,
+            $chargedAmount,
             $guest !== '' ? "checkout by {$guest}" : 'online checkout',
             [
                 'payable_type' => $request->payable_type,
@@ -3392,8 +3480,20 @@ class PaymentController extends Controller
             return;
         }
 
-        $staffCaller = $request && app(\App\Services\AddOnRuleService::class)->isStaff($request->user('sanctum'));
-        $looksLikeThisCheckout = fn ($record): bool => $staffCaller
+        $caller = $request?->user('sanctum');
+        $staffCaller = $request && app(\App\Services\AddOnRuleService::class)->isStaff($caller);
+        $staffOwns = function ($record) use ($staffCaller, $caller): bool {
+            if (! $staffCaller) {
+                return false;
+            }
+
+            $companyId = $record instanceof AttractionPurchase
+                ? $record->attraction?->location?->company_id
+                : $record->location?->company_id;
+
+            return $companyId !== null && (int) $companyId === (int) $caller->company_id;
+        };
+        $looksLikeThisCheckout = fn ($record): bool => $staffOwns($record)
             || ($request && $this->isFreshOnlineCheckout($record) && $this->provesCheckout($request, $payableType, $record));
 
         try {
@@ -3688,15 +3788,16 @@ class PaymentController extends Controller
             }
         }
 
+        $charged = fn ($payment) => (float) $payment->amount + (float) ($payment->booking_fee ?? 0);
         $summary = [
             'total_count' => $payments->count(),
-            'total_amount' => $payments->sum('amount'),
+            'total_amount' => $payments->sum($charged),
             'completed_count' => $payments->where('status', 'completed')->count(),
-            'completed_amount' => $payments->where('status', 'completed')->sum('amount'),
+            'completed_amount' => $payments->where('status', 'completed')->sum($charged),
             'pending_count' => $payments->where('status', 'pending')->count(),
-            'pending_amount' => $payments->where('status', 'pending')->sum('amount'),
+            'pending_amount' => $payments->where('status', 'pending')->sum($charged),
             'refunded_count' => $payments->where('status', 'refunded')->count(),
-            'refunded_amount' => $payments->where('status', 'refunded')->sum('amount'),
+            'refunded_amount' => $payments->where('status', 'refunded')->sum($charged),
         ];
 
         $locationName = 'All Locations';
@@ -4005,21 +4106,22 @@ class PaymentController extends Controller
         }
 
         if ($viewMode === 'report') {
+            $charged = fn ($payment) => (float) $payment->amount + (float) ($payment->booking_fee ?? 0);
             $summary = [
                 'total_count' => $payments->count(),
-                'total_amount' => $payments->sum('amount'),
+                'total_amount' => $payments->sum($charged),
                 'completed_count' => $payments->where('status', 'completed')->count(),
-                'completed_amount' => $payments->where('status', 'completed')->sum('amount'),
+                'completed_amount' => $payments->where('status', 'completed')->sum($charged),
                 'pending_count' => $payments->where('status', 'pending')->count(),
-                'pending_amount' => $payments->where('status', 'pending')->sum('amount'),
+                'pending_amount' => $payments->where('status', 'pending')->sum($charged),
                 'refunded_count' => $payments->where('status', 'refunded')->count(),
-                'refunded_amount' => $payments->where('status', 'refunded')->sum('amount'),
+                'refunded_amount' => $payments->where('status', 'refunded')->sum($charged),
                 'booking_count' => $payments->where('payable_type', Payment::TYPE_BOOKING)->count(),
-                'booking_amount' => $payments->where('payable_type', Payment::TYPE_BOOKING)->sum('amount'),
+                'booking_amount' => $payments->where('payable_type', Payment::TYPE_BOOKING)->sum($charged),
                 'attraction_count' => $payments->where('payable_type', Payment::TYPE_ATTRACTION_PURCHASE)->count(),
-                'attraction_amount' => $payments->where('payable_type', Payment::TYPE_ATTRACTION_PURCHASE)->sum('amount'),
+                'attraction_amount' => $payments->where('payable_type', Payment::TYPE_ATTRACTION_PURCHASE)->sum($charged),
                 'event_purchase_count' => $payments->where('payable_type', Payment::TYPE_EVENT_PURCHASE)->count(),
-                'event_purchase_amount' => $payments->where('payable_type', Payment::TYPE_EVENT_PURCHASE)->sum('amount'),
+                'event_purchase_amount' => $payments->where('payable_type', Payment::TYPE_EVENT_PURCHASE)->sum($charged),
             ];
 
             $filters = [];
@@ -4267,15 +4369,16 @@ class PaymentController extends Controller
             }
         }
 
+        $charged = fn ($payment) => (float) $payment->amount + (float) ($payment->booking_fee ?? 0);
         $summary = [
             'total_invoices' => $payments->count(),
-            'total_amount' => $payments->sum('amount'),
+            'total_amount' => $payments->sum($charged),
             'completed_count' => $payments->where('status', 'completed')->count(),
-            'completed_amount' => $payments->where('status', 'completed')->sum('amount'),
+            'completed_amount' => $payments->where('status', 'completed')->sum($charged),
             'pending_count' => $payments->where('status', 'pending')->count(),
-            'pending_amount' => $payments->where('status', 'pending')->sum('amount'),
+            'pending_amount' => $payments->where('status', 'pending')->sum($charged),
             'refunded_count' => $payments->where('status', 'refunded')->count(),
-            'refunded_amount' => $payments->where('status', 'refunded')->sum('amount'),
+            'refunded_amount' => $payments->where('status', 'refunded')->sum($charged),
             'total_bookings' => $payments->unique('payable_id')->count(),
         ];
 

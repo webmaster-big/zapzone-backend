@@ -45,7 +45,7 @@ class EventPurchaseController extends Controller
                 'customer:id,first_name,last_name,email,phone',
                 'location:id,name',
                 'addOns:id,name',
-                'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at',
+                'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at'),
             ]);
 
             $this->applyAuthScope($query, $request);
@@ -297,6 +297,18 @@ class EventPurchaseController extends Controller
                 if ($rejection) {
                     return response()->json(['success' => false, 'code' => 'PRICE_MISMATCH', 'message' => $rejection], 422);
                 }
+
+                $trustedFees = app(CheckoutTotalGuard::class)->trustedAppliedFees(
+                    $validated['applied_fees'] ?? null,
+                    $expectation['fees'] ?? [],
+                    $checkoutActor,
+                    ['fee_name', 'fee_amount', 'fee_application_type', 'fee_support_id'],
+                    ['purchase_type' => 'event_purchase', 'event_id' => $event->id, 'location_id' => $event->location_id]
+                );
+
+                if ($trustedFees !== ($validated['applied_fees'] ?? null)) {
+                    $validated['applied_fees'] = $trustedFees;
+                }
             }
 
             $callerIsStaff = app(\App\Services\AddOnRuleService::class)->isStaff($request->user('sanctum'));
@@ -329,6 +341,7 @@ class EventPurchaseController extends Controller
                         ? 'This purchase was already saved. Check it in Purchases before taking payment again.'
                         : 'This purchase already went through, so your card was not charged again. Please check your email for your tickets.',
                     'data' => $earlierAttempt->load(['event', 'customer', 'location:id,name', 'addOns']),
+                    'booking_fee' => \App\Support\BookingFee::netForPayable(\App\Models\Payment::TYPE_EVENT_PURCHASE, $earlierAttempt->id),
                 ], 409);
             }
 
@@ -1496,7 +1509,7 @@ class EventPurchaseController extends Controller
                 'customer:id,first_name,last_name,email,phone',
                 'location:id,name',
                 'addOns:id,name',
-                'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at',
+                'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at'),
             ]);
 
         if ($refusal = $this->limitListingToRequester($query, $request)) {

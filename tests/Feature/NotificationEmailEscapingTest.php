@@ -175,7 +175,7 @@ class NotificationEmailEscapingTest extends TestCase
 
         $variables = $service->buildVariables($booking->fresh(), 'booking', true);
         $this->assertStringContainsString('&lt;b&gt;Cake&lt;/b&gt; x2', $variables['addons_list']);
-        $this->assertStringContainsString('src="/storage/qrcodes/a&quot;b.png"', $variables['qr_code']);
+        $this->assertSame('', $variables['qr_code']);
         $this->assertSame('<i>Jo</i>', $variables['customer_name']);
     }
 

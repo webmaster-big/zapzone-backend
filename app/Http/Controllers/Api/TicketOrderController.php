@@ -133,6 +133,7 @@ class TicketOrderController extends Controller
                     ? 'This order was already saved. Check it in Orders before taking payment again.'
                     : 'This order already went through, so your card was not charged again. Please check your email for your tickets.',
                 'data' => $this->present($earlierOrder->load(['attractionPurchases.attraction', 'attractionPurchases.addOns', 'eventPurchases.event', 'eventPurchases.addOns', 'location'])),
+                'booking_fee' => \App\Support\BookingFee::netForPayable(\App\Models\Payment::TYPE_TICKET_ORDER, $earlierOrder->id),
             ], 409);
         }
 
@@ -328,7 +329,7 @@ class TicketOrderController extends Controller
     {
         $query = TicketOrder::query()
             ->withoutHeavyColumns()
-            ->with(['location', 'customer', 'attractionPurchases.attraction', 'attractionPurchases.addOns', 'eventPurchases.event', 'eventPurchases.addOns', 'payments:id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at']);
+            ->with(['location', 'customer', 'attractionPurchases.attraction', 'attractionPurchases.addOns', 'eventPurchases.event', 'eventPurchases.addOns', 'payments:' . \App\Models\Payment::listColumns('id,payable_id,payable_type,status,method,card_last_four,card_type,amount,currency,paid_at,created_at')]);
 
         if ($refusal = $this->limitListingToRequester($query, $request)) {
             return $refusal;
@@ -807,6 +808,7 @@ class TicketOrderController extends Controller
                     'status' => $payment->status,
                     'method' => $payment->method,
                     'amount' => $payment->amount,
+                    'booking_fee' => $payment->booking_fee,
                     'card_type' => $payment->card_type,
                     'card_last_four' => $payment->card_last_four,
                     'card_label' => $payment->card_label,

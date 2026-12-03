@@ -261,11 +261,28 @@
                                 </tr>
                             </table>
 
+                            @if(($bookingFee ?? 0) > 0)
+                            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 0 0 20px 0;">
+                                <tr>
+                                    <td style="padding: 4px 0; font-size: 14px; color: #6b7280;">Booking fee</td>
+                                    <td align="right" style="padding: 4px 0; font-size: 14px; color: #111827;">${{ number_format($bookingFee, 2) }}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 4px 0; font-size: 14px; color: #6b7280;">Total with booking fee</td>
+                                    <td align="right" style="padding: 4px 0; font-size: 14px; color: #111827;">${{ number_format((float) $purchase->total_amount + $bookingFee, 2) }}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 4px 0; font-size: 14px; color: #6b7280;">Amount paid (incl. booking fee)</td>
+                                    <td align="right" style="padding: 4px 0; font-size: 14px; font-weight: 600; color: #111827;">${{ number_format((float) $purchase->amount_paid + $bookingFee, 2) }}</td>
+                                </tr>
+                            </table>
+                            @endif
+
                             @if($purchase->amount_paid > 0 && $purchase->amount_paid < $purchase->total_amount)
                             <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #fef2f2; border-radius: 6px; border: 1px solid #dc2626; margin: 0 0 20px 0;">
                                 <tr>
                                     <td style="padding: 12px 20px; text-align: center;">
-                                        <p style="margin: 0; padding: 0; font-size: 14px; color: #991b1b; font-weight: 500;">Amount Paid: ${{ number_format($purchase->amount_paid, 2) }} &mdash; Balance Due: ${{ number_format($purchase->total_amount - $purchase->amount_paid, 2) }}</p>
+                                        <p style="margin: 0; padding: 0; font-size: 14px; color: #991b1b; font-weight: 500;">{{ ($bookingFee ?? 0) > 0 ? 'Paid toward order' : 'Amount Paid' }}: ${{ number_format($purchase->amount_paid, 2) }} &mdash; Balance Due: ${{ number_format($purchase->total_amount - $purchase->amount_paid, 2) }}</p>
                                     </td>
                                 </tr>
                             </table>

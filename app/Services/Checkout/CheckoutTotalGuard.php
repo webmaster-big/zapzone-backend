@@ -56,4 +56,36 @@ class CheckoutTotalGuard
 
         return null;
     }
+
+    public function trustedAppliedFees(?array $clientFees, array $serverFees, mixed $actor, array $keys, array $context = []): ?array
+    {
+        if ($actor instanceof User) {
+            return $clientFees;
+        }
+
+        $sum = fn (array $fees): int => array_sum(array_map(
+            fn ($fee) => is_array($fee) ? max(0, (int) round(((float) ($fee['fee_amount'] ?? 0)) * 100)) : 0,
+            $fees
+        ));
+        $tolerance = (int) round(((float) config('checkout.total_tolerance', 0.05)) * 100);
+
+        if ($sum($clientFees ?? []) <= $sum($serverFees) + $tolerance) {
+            return $clientFees;
+        }
+
+        Log::channel(config('checkout.log_channel') ?: config('logging.default'))
+            ->warning('checkout.applied_fees.inflated', array_merge($context, [
+                'actor_type' => $actor ? class_basename($actor) : 'guest',
+                'actor_id' => $actor?->getKey(),
+                'client_applied_fees' => $clientFees,
+                'server_fees' => $serverFees,
+            ]));
+
+        $trusted = array_values(array_map(
+            fn (array $fee) => array_intersect_key($fee, array_flip($keys)),
+            array_filter($serverFees, 'is_array')
+        ));
+
+        return $trusted === [] ? null : $trusted;
+    }
 }

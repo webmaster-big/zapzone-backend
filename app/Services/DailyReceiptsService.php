@@ -110,6 +110,7 @@ class DailyReceiptsService
                 'id', 'location_id', 'payable_type', 'payable_id', 'amount', 'status', 'channel', 'method',
                 'reverses_payment_id', 'transaction_id', 'external_reference', 'paid_at', 'refunded_at', 'created_at',
                 DB::raw('LEFT(COALESCE(notes, \'\'), 24) as notes_head'),
+                \App\Support\SchemaSupport::hasColumn('payments', 'booking_fee') ? 'booking_fee' : DB::raw('0 as booking_fee'),
             ])
             ->orderBy('id')
             ->get();
@@ -124,7 +125,7 @@ class DailyReceiptsService
                 continue;
             }
 
-            $cents = (int) round(((float) $row->amount) * 100);
+            $cents = (int) round(((float) $row->amount + (float) ($row->booking_fee ?? 0)) * 100);
             $column = $this->columnFor($row->channel, $row->method);
             $base = [
                 'payment_id' => (int) $row->id,

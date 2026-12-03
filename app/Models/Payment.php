@@ -30,10 +30,14 @@ class Payment extends Model
                 $payment->channel = self::channelFor($payment);
             }
 
-            foreach (['recorded_by', 'reverses_payment_id', 'external_reference'] as $column) {
+            foreach (['recorded_by', 'reverses_payment_id', 'external_reference', 'booking_fee'] as $column) {
                 if (array_key_exists($column, $payment->getAttributes()) && !\App\Support\SchemaSupport::hasColumn('payments', $column)) {
                     unset($payment->{$column});
                 }
+            }
+
+            if ($payment->payment_kind === null && \App\Support\SchemaSupport::hasColumn('payments', 'payment_kind')) {
+                $payment->payment_kind = self::kindAtPayment($payment);
             }
         });
     }
@@ -64,6 +68,49 @@ class Payment extends Model
         return self::CHANNEL_UNVERIFIED;
     }
 
+    public const KIND_DEPOSIT = 'deposit';
+    public const KIND_FULL = 'full';
+    public const KIND_BALANCE = 'balance';
+
+    public static function kindAtPayment(Payment $payment): ?string
+    {
+        if ($payment->reverses_payment_id || in_array($payment->status, ['refunded', 'voided', 'failed'], true) || ! $payment->payable_id) {
+            return null;
+        }
+
+        $table = match ($payment->payable_type) {
+            self::TYPE_BOOKING => 'bookings',
+            self::TYPE_ATTRACTION_PURCHASE => 'attraction_purchases',
+            self::TYPE_EVENT_PURCHASE => 'event_purchases',
+            self::TYPE_TICKET_ORDER => 'ticket_orders',
+            default => null,
+        };
+
+        if ($table === null) {
+            return null;
+        }
+
+        $total = \Illuminate\Support\Facades\DB::table($table)->where('id', $payment->payable_id)->value('total_amount');
+
+        if ($total === null) {
+            return null;
+        }
+
+        $rows = self::where('payable_type', $payment->payable_type)->where('payable_id', $payment->payable_id);
+        $captured = (float) (clone $rows)->where('status', 'completed')->sum('amount');
+        $returned = (float) (clone $rows)->where('status', 'refunded')
+            ->where(fn ($q) => $q->whereNotNull('reverses_payment_id')->orWhere('notes', 'like', 'Refund from Payment #%'))
+            ->sum('amount');
+
+        if ($captured - $returned > 0.005) {
+            return self::KIND_BALANCE;
+        }
+
+        $tolerance = (float) config('checkout.total_tolerance', 0.05);
+
+        return (float) $payment->amount + $tolerance >= (float) $total ? self::KIND_FULL : self::KIND_DEPOSIT;
+    }
+
     public const TYPE_BOOKING = 'booking';
     public const TYPE_ATTRACTION_PURCHASE = 'attraction_purchase';
     public const TYPE_EVENT_PURCHASE = 'event_purchase';
@@ -76,6 +123,8 @@ class Payment extends Model
         'customer_id',
         'transaction_id',
         'amount',
+        'booking_fee',
+        'payment_kind',
         'currency',
         'method',
         'status',
@@ -100,11 +149,17 @@ class Payment extends Model
 
     protected $casts = [
         'amount' => 'decimal:2',
+        'booking_fee' => 'decimal:2',
         'paid_at' => 'datetime',
         'refunded_at' => 'datetime',
         'terms_accepted' => 'boolean',
     ];
 
+
+    public static function listColumns(string $columns): string
+    {
+        return \App\Support\SchemaSupport::hasColumn('payments', 'booking_fee') ? $columns . ',booking_fee' : $columns;
+    }
 
     public function getCardLabelAttribute(): ?string
     {

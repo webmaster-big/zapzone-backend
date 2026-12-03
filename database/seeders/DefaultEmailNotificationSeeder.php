@@ -736,7 +736,7 @@ HTML;
             <tr>
                 <td style="padding: 12px 16px; font-size: 14px;">
                     <strong style="color: #6b7280;">Total:</strong>
-                    <span style="color: #111827; font-weight: 600; float: right;">{{booking_total}}</span>
+                    <span style="color: #111827; font-weight: 600; float: right;">{{booking_total}}</span>{{booking_fee_note}}
                 </td>
             </tr>
         </table>
@@ -843,7 +843,7 @@ HTML;
             <tr>
                 <td style="padding: 12px 16px; border-bottom: 1px solid #e5e7eb; font-size: 14px;">
                     <strong style="color: #6b7280;">Total:</strong>
-                    <span style="color: #111827; font-weight: 600; float: right;">{{booking_total}}</span>
+                    <span style="color: #111827; font-weight: 600; float: right;">{{booking_total}}</span>{{booking_fee_note}}
                 </td>
             </tr>
             <tr>
@@ -1131,7 +1131,7 @@ HTML;
             <tr>
                 <td style="padding: 12px 16px; border-bottom: 1px solid #e5e7eb; font-size: 14px;">
                     <strong style="color: #6b7280;">Total:</strong>
-                    <span style="color: #111827; font-weight: 600; float: right;">{{purchase_total}}</span>
+                    <span style="color: #111827; font-weight: 600; float: right;">{{purchase_total}}</span>{{purchase_booking_fee_note}}
                 </td>
             </tr>
             <tr>
@@ -1425,6 +1425,15 @@ HTML;
     }
 
     protected static function getEventConfirmationCustomerBody(): string
+    {
+        return str_replace(
+            '<span style="color: #111827; float: right;">{{event_total}}</span>',
+            '<span style="color: #111827; float: right;">{{event_total}}</span>{{event_booking_fee_note}}',
+            self::eventConfirmationShell()
+        );
+    }
+
+    protected static function eventConfirmationShell(): string
     {
         return self::shell(
             '#1e40af',

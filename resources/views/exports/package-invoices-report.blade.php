@@ -383,7 +383,10 @@
                             <span class="status-badge {{ $payment->status }}">{{ ucfirst($payment->status) }}</span>
                         </td>
                         <td class="right">
-                            <span class="amount">${{ number_format($payment->amount, 2) }}</span>
+                            <span class="amount">${{ number_format((float) $payment->amount + (float) ($payment->booking_fee ?? 0), 2) }}</span>
+                            @if((float) ($payment->booking_fee ?? 0) > 0)
+                                <div style="font-size: 7pt; color: #a0aec0;">incl. ${{ number_format((float) $payment->booking_fee, 2) }} booking fee</div>
+                            @endif
                         </td>
                         <td style="font-size: 7pt; color: #a0aec0;">
                             {{ $payment->transaction_id }}

@@ -826,18 +826,34 @@ class PageAnalyticsController extends Controller
 
         $parts = parse_url($url);
 
-        if ($parts === false || empty($parts['query'])) {
+        if ($parts === false || (empty($parts['query']) && ! str_contains((string) ($parts['fragment'] ?? ''), '='))) {
             return $url;
         }
 
-        parse_str($parts['query'], $query);
+        $query = [];
 
-        foreach (self::PRIVATE_QUERY_KEYS as $key) {
-            unset($query[$key]);
+        if (! empty($parts['query'])) {
+            parse_str($parts['query'], $query);
+
+            foreach (self::PRIVATE_QUERY_KEYS as $key) {
+                unset($query[$key]);
+            }
+
+            if (isset($query['next']) && is_string($query['next'])) {
+                $query['next'] = self::withoutPrivateKeys($query['next']);
+            }
         }
 
-        if (isset($query['next']) && is_string($query['next'])) {
-            $query['next'] = self::withoutPrivateKeys($query['next']);
+        $fragment = $parts['fragment'] ?? null;
+
+        if ($fragment !== null && str_contains($fragment, '=')) {
+            parse_str($fragment, $hash);
+
+            foreach (self::PRIVATE_QUERY_KEYS as $key) {
+                unset($hash[$key]);
+            }
+
+            $fragment = $hash !== [] ? http_build_query($hash, '', '&', PHP_QUERY_RFC3986) : null;
         }
 
         return (isset($parts['scheme']) ? $parts['scheme'] . '://' : '')
@@ -845,7 +861,7 @@ class PageAnalyticsController extends Controller
             . (isset($parts['port']) ? ':' . $parts['port'] : '')
             . ($parts['path'] ?? '')
             . ($query !== [] ? '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986) : '')
-            . (isset($parts['fragment']) ? '#' . $parts['fragment'] : '');
+            . ($fragment !== null && $fragment !== '' ? '#' . $fragment : '');
     }
 
     protected function validateEvent(Request $request): array
