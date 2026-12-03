@@ -3,7 +3,6 @@
 namespace App\Support;
 
 use App\Models\Booking;
-use App\Models\Customer;
 use App\Models\WaiverTemplate;
 use App\Services\WaiverService;
 use Carbon\Carbon;
@@ -78,17 +77,5 @@ class PartyOrganizerLink
         $fallback = WaiverTemplate::resolveForActivity($companyId, $booking->location_id, $booking->package_id, []);
 
         return $fallback && ! $fallback->isEscapeRoom() ? $fallback : null;
-    }
-
-    public static function grants(mixed $given, mixed $customer, Booking $booking): bool
-    {
-        $expected = self::token($booking);
-
-        return $customer instanceof Customer
-            && is_string($given)
-            && $given !== ''
-            && $expected !== ''
-            && hash_equals($expected, $given)
-            && strcasecmp(trim((string) $customer->email), self::organizerEmail($booking)) === 0;
     }
 }

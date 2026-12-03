@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Http\Controllers\Api\SmsNotificationController;
 use App\Models\Booking;
 use App\Models\Company;
 use App\Models\Location;
@@ -180,7 +181,10 @@ class WaiverTextTemplateTest extends TestCase
             ])
             ->assertOk();
 
-        $this->assertSame('Zap Zone: please sign before your visit: https://book.zapzone.test/waiver/sample', $preview->json('data.message'));
+        $sampleLink = 'https://book.zapzone.test/waiver/' . SmsNotificationController::SAMPLE_WAIVER_TOKEN;
+        $this->assertSame('Zap Zone: please sign before your visit: ' . $sampleLink, $preview->json('data.message'));
+        $this->assertSame(strlen(Waiver::generateUniqueToken()), strlen(SmsNotificationController::SAMPLE_WAIVER_TOKEN), 'the sample link is as long as a real waiver link');
+        $this->assertSame(mb_strlen('Zap Zone: please sign before your visit: ' . $sampleLink), $preview->json('data.characters'));
         $this->assertSame(1, $preview->json('data.segments'));
         $this->assertFalse($preview->json('data.unicode'));
         $this->assertSame([], $preview->json('data.problems'));
@@ -316,7 +320,7 @@ class WaiverTextTemplateTest extends TestCase
             ->assertOk();
 
         $this->assertCount(1, $this->texts);
-        $this->assertStringContainsString('https://book.zapzone.test/waiver/sample', $this->texts[0]['message']);
+        $this->assertStringContainsString('https://book.zapzone.test/waiver/' . SmsNotificationController::SAMPLE_WAIVER_TOKEN, $this->texts[0]['message']);
         $this->assertStringNotContainsString('{{waiver_link}}', $this->texts[0]['message']);
     }
 
@@ -421,6 +425,6 @@ class WaiverTextTemplateTest extends TestCase
         $this->actingAs($this->admin, 'sanctum')
             ->postJson('/api/sms-notifications/preview', ['trigger_type' => $booking->trigger_type, 'body' => $booking->getEffectiveBody()])
             ->assertOk()
-            ->assertJsonPath('data.message', fn (string $message) => str_contains($message, 'please complete your waiver before you arrive: https://book.zapzone.test/waiver/sample'));
+            ->assertJsonPath('data.message', fn (string $message) => str_contains($message, 'please complete your waiver before you arrive: https://book.zapzone.test/waiver/' . SmsNotificationController::SAMPLE_WAIVER_TOKEN));
     }
 }

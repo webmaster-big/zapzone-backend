@@ -537,6 +537,117 @@ class BookingFeeChargeTest extends TestCase
         );
     }
 
+    public function test_cart_items_in_the_customer_portal_carry_their_share_of_the_order_booking_fee(): void
+    {
+        $customer = Customer::create([
+            'first_name' => 'Pat',
+            'last_name' => 'Cart',
+            'email' => 'cart.portal@example.com',
+            'phone' => '3135550111',
+            'password' => Hash::make('secret-password'),
+            'status' => 'active',
+        ]);
+        $order = TicketOrder::create([
+            'reference_number' => 'ORD' . now()->format('Ymd') . 'SHARE1',
+            'company_id' => $this->company->id,
+            'location_id' => $this->taylor->id,
+            'customer_id' => $customer->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => 'cart.portal@example.com',
+            'purchase_date' => now('America/Detroit')->toDateString(),
+            'item_count' => 2,
+            'ticket_count' => 3,
+            'subtotal' => 46,
+            'total_amount' => 46,
+            'amount_paid' => 46,
+            'payment_method' => 'authorize.net',
+            'status' => 'confirmed',
+        ]);
+        $attraction = Attraction::create([
+            'location_id' => $this->taylor->id,
+            'name' => 'Axe Throwing',
+            'description' => 'Throw axes',
+            'category' => 'Activities',
+            'price' => 10,
+            'duration' => 30,
+            'max_capacity' => 20,
+            'status' => 'active',
+        ]);
+        $line = AttractionPurchase::create([
+            'attraction_id' => $attraction->id,
+            'customer_id' => $customer->id,
+            'ticket_order_id' => $order->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => 'cart.portal@example.com',
+            'quantity' => 2,
+            'total_amount' => 20,
+            'amount_paid' => 20,
+            'payment_method' => 'authorize.net',
+            'status' => 'confirmed',
+            'purchase_date' => now()->toDateString(),
+        ]);
+        $event = \App\Models\Event::create([
+            'location_id' => $this->taylor->id,
+            'name' => 'Glow Night',
+            'date_type' => 'one_time',
+            'start_date' => now()->addDay()->toDateString(),
+            'time_start' => '18:00',
+            'time_end' => '22:00',
+            'interval_minutes' => 60,
+            'price' => 26,
+            'is_active' => true,
+        ]);
+        $eventLine = \App\Models\EventPurchase::create([
+            'reference_number' => 'EV' . uniqid(),
+            'event_id' => $event->id,
+            'ticket_order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'location_id' => $this->taylor->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => 'cart.portal@example.com',
+            'purchase_date' => now()->addDay()->toDateString(),
+            'purchase_time' => '18:00',
+            'quantity' => 1,
+            'total_amount' => 26,
+            'amount_paid' => 26,
+            'payment_method' => 'authorize.net',
+            'payment_status' => 'paid',
+            'status' => 'confirmed',
+        ]);
+        Payment::create([
+            'location_id' => $this->taylor->id,
+            'amount' => 46,
+            'booking_fee' => 1.58,
+            'currency' => 'USD',
+            'method' => 'authorize.net',
+            'status' => 'completed',
+            'transaction_id' => 'TXN-ORDER-SHARE',
+            'payable_type' => Payment::TYPE_TICKET_ORDER,
+            'payable_id' => $order->id,
+            'paid_at' => now(),
+        ]);
+        $alone = AttractionPurchase::create([
+            'attraction_id' => $attraction->id,
+            'customer_id' => $customer->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => 'cart.portal@example.com',
+            'quantity' => 1,
+            'total_amount' => 10,
+            'amount_paid' => 10,
+            'payment_method' => 'authorize.net',
+            'status' => 'confirmed',
+            'purchase_date' => now()->toDateString(),
+        ]);
+
+        $this->withHeader('Authorization', 'Bearer ' . $customer->createToken('portal')->plainTextToken);
+        $attractions = collect($this->getJson('/api/attraction-purchases/customer')->assertOk()->json('data.purchases'))->keyBy('id');
+        $events = collect($this->getJson('/api/event-purchases/customer')->assertOk()->json('data.purchases'))->keyBy('id');
+
+        $this->assertEquals(0.69, $attractions[$line->id]['order_booking_fee'], 'the $20 item carries its share of the $1.58 order fee');
+        $this->assertEquals(0.89, $events[$eventLine->id]['order_booking_fee'], 'the $26 item carries the rest');
+        $this->assertArrayNotHasKey('order_booking_fee', $attractions[$alone->id], 'a purchase outside a cart keeps its own payments');
+    }
+
     public function test_a_repeated_cart_checkout_reports_the_booking_fee_it_already_took(): void
     {
         $order = TicketOrder::create([

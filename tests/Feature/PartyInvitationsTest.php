@@ -732,6 +732,31 @@ class PartyInvitationsTest extends TestCase
         }
     }
 
+    public function test_an_account_with_the_organizers_email_cannot_keep_using_the_link_after_the_booking_date(): void
+    {
+        $booking = $this->booking($this->party, ['booking_date' => '2026-12-19', 'guest_email' => 'Guest.Parent@Example.test']);
+        $signedUp = $this->customer('guest.parent@example.test', false);
+        $token = PartyOrganizerLink::token($booking);
+
+        try {
+            Carbon::setTestNow(Carbon::parse('2026-12-19 23:59:00', 'America/Detroit'));
+            $this->asCustomer($signedUp)->getJson("/api/customer/party/{$booking->id}?k={$token}")->assertOk();
+
+            Carbon::setTestNow(Carbon::parse('2026-12-20 00:00:30', 'America/Detroit'));
+            $this->asCustomer($signedUp)->getJson("/api/customer/party/{$booking->id}?k={$token}")
+                ->assertStatus(410)
+                ->assertJsonPath('code', 'PARTY_LINK_EXPIRED');
+            $this->asCustomer($signedUp)->postJson("/api/customer/party/{$booking->id}/guests?k={$token}", [
+                'recipients' => [['name' => 'Jamie Guest', 'email' => 'jamie@example.test']],
+            ])->assertStatus(410);
+
+            $booking->update(['customer_id' => $signedUp->id]);
+            $this->asCustomer($signedUp)->getJson("/api/customer/party/{$booking->id}")->assertOk();
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
     public function test_the_link_key_never_reaches_the_api_log(): void
     {
         $logFile = storage_path('logs/party-link-key-test.log');

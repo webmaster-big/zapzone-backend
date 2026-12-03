@@ -4,6 +4,8 @@ namespace App\Support;
 
 use App\Models\Location;
 use App\Models\Payment;
+use App\Services\DailyReceiptsService;
+use Illuminate\Support\Facades\DB;
 
 final class BookingFee
 {
@@ -100,6 +102,41 @@ final class BookingFee
             ->pluck('fee', 'status');
 
         return max(0, self::toCents($byStatus['completed'] ?? 0) - self::toCents($byStatus['refunded'] ?? 0)) / 100;
+    }
+
+    public static function orderLineShareCents(int $orderId): array
+    {
+        $feeCents = self::toCents(self::netForPayable(Payment::TYPE_TICKET_ORDER, $orderId));
+
+        if ($feeCents <= 0) {
+            return [];
+        }
+
+        $weights = [];
+
+        foreach (['attraction_purchases' => Payment::TYPE_ATTRACTION_PURCHASE, 'event_purchases' => Payment::TYPE_EVENT_PURCHASE] as $table => $type) {
+            foreach (DB::table($table)->where('ticket_order_id', $orderId)->whereNull('deleted_at')->orderBy('id')->get(['id', 'total_amount']) as $line) {
+                $weights[$type . ':' . $line->id] = (int) round(((float) $line->total_amount) * 100);
+            }
+        }
+
+        return DailyReceiptsService::allocateCents($feeCents, $weights);
+    }
+
+    public static function attachOrderShares(iterable $purchases, string $payableType): void
+    {
+        $shares = [];
+
+        foreach ($purchases as $purchase) {
+            $orderId = (int) ($purchase->ticket_order_id ?? 0);
+
+            if ($orderId <= 0) {
+                continue;
+            }
+
+            $shares[$orderId] ??= self::orderLineShareCents($orderId);
+            $purchase->setAttribute('order_booking_fee', ($shares[$orderId][$payableType . ':' . $purchase->id] ?? 0) / 100);
+        }
     }
 
     public static function describe(float|string $amount, float|string $fee): string

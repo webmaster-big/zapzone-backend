@@ -240,7 +240,7 @@ class PartyOrganizerController extends Controller
         $customer = $request->user('sanctum');
         $given = PartyOrganizerLink::presentedKey($request);
 
-        if (! self::customerOwnsBooking($customer, $booking) && ! PartyOrganizerLink::grants($given, $customer, $booking)) {
+        if (! self::customerOwnsBooking($customer, $booking)) {
             if (PartyOrganizerLink::opens($given, $booking)) {
                 if (! PartyOrganizerLink::stillOpen($booking)) {
                     $booking->loadMissing('location');

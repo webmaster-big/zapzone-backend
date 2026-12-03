@@ -235,6 +235,7 @@ class AttractionPurchaseController extends Controller
 
         $perPage = min($request->get('per_page', 15), 100);
         $purchases = $query->paginate($perPage);
+        \App\Support\BookingFee::attachOrderShares($purchases->items(), \App\Models\Payment::TYPE_ATTRACTION_PURCHASE);
 
         return response()->json([
             'success' => true,

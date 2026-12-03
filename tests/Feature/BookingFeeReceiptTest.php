@@ -276,6 +276,14 @@ class BookingFeeReceiptTest extends TestCase
         $this->assertStringContainsString('total $10.35', $texts[0], 'the text shows what the card was charged');
 
         $texts = [];
+        SmsNotification::where('company_id', $this->company->id)
+            ->where('trigger_type', SmsNotification::TRIGGER_PURCHASE_CONFIRMED)
+            ->update(['body' => 'Paid {{purchase_amount_paid}} plus a {{purchase_booking_fee}} booking fee, total {{purchase_total}}']);
+        $service->triggerPurchaseNotification($purchase, SmsNotification::TRIGGER_PURCHASE_CONFIRMED);
+        $this->assertNotEmpty($texts);
+        $this->assertStringContainsString('Paid $10.00 plus a $0.35 booking fee, total $10.35', $texts[0], 'the amount paid keeps its meaning before the fee, so the fee is never counted twice');
+
+        $texts = [];
         $order = TicketOrder::create([
             'reference_number' => 'ORD' . uniqid(),
             'company_id' => $this->company->id,

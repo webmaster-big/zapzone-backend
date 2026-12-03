@@ -18,6 +18,8 @@ class SmsNotificationController extends Controller
 {
     use \App\Http\Traits\ScopesByAuthUser;
 
+    public const SAMPLE_WAIVER_TOKEN = 'SampleLinkK7q2Rw9Xy4Zb6Cd8Ef0Gh3Jk5Mn7Pq9Rs2Tv4W';
+
     public function index(Request $request): JsonResponse
     {
         $user = Auth::user();
@@ -429,8 +431,8 @@ class SmsNotificationController extends Controller
             'purchase_total' => '$80.00',
             'payment_amount' => '$80.00',
             'payment_reference' => 'BK-100245',
-            'waiver_link' => $site . '/waiver/sample',
-            'waiver_line' => \App\Services\EmailNotificationService::waiverLine($site . '/waiver/sample'),
+            'waiver_link' => $site . '/waiver/' . self::SAMPLE_WAIVER_TOKEN,
+            'waiver_line' => \App\Services\EmailNotificationService::waiverLine($site . '/waiver/' . self::SAMPLE_WAIVER_TOKEN),
             'guest_first_name' => 'Sam',
             'host_name' => 'Jane Doe',
             'rsvp_url' => $site . '/rsvp/sample',
