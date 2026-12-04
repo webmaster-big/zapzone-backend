@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Location;
 use App\Models\Payment;
+use App\Support\BookingFee;
 use App\Support\DateRange;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
@@ -111,10 +112,12 @@ class DailyReceiptsService
                 'reverses_payment_id', 'transaction_id', 'external_reference', 'paid_at', 'refunded_at', 'created_at',
                 DB::raw('LEFT(COALESCE(notes, \'\'), 24) as notes_head'),
                 \App\Support\SchemaSupport::hasColumn('payments', 'booking_fee') ? 'booking_fee' : DB::raw('0 as booking_fee'),
+                \App\Support\SchemaSupport::hasColumn('payments', 'booking_fee_lines') ? 'booking_fee_lines' : DB::raw('NULL as booking_fee_lines'),
             ])
             ->orderBy('id')
             ->get();
 
+        $feeLines = $this->orderFeeLineCents($rows);
         $reversedInPlace = $this->capturesWithoutReversalRows($rows);
         $duplicateReceipts = $this->duplicateReceiptIds($rows);
         $timezones = $this->locationTimezones($rows->pluck('location_id')->filter()->unique()->all());
@@ -126,6 +129,7 @@ class DailyReceiptsService
             }
 
             $cents = (int) round(((float) $row->amount + (float) ($row->booking_fee ?? 0)) * 100);
+            $feeCents = (int) round(((float) ($row->booking_fee ?? 0)) * 100);
             $column = $this->columnFor($row->channel, $row->method);
             $base = [
                 'payment_id' => (int) $row->id,
@@ -137,19 +141,53 @@ class DailyReceiptsService
             $tz = $timezones[$row->location_id] ?? DateRange::businessTimezone();
 
             if ($this->isReversalRow($row)) {
-                $events->push($this->event($base, -$cents, $row->refunded_at ?? $row->created_at, $storageTz, $tz));
+                $original = $feeLines[(int) $row->reverses_payment_id] ?? null;
+                $events->push($this->event($base + ['fee_cents' => -$feeCents, 'fee_line_cents' => $original], -$cents, $row->refunded_at ?? $row->created_at, $storageTz, $tz));
 
                 continue;
             }
 
-            $events->push($this->event($base, $cents, $row->paid_at ?? $row->created_at, $storageTz, $tz));
+            $own = $feeLines[(int) $row->id] ?? null;
+            $events->push($this->event($base + ['fee_cents' => $feeCents, 'fee_line_cents' => $own], $cents, $row->paid_at ?? $row->created_at, $storageTz, $tz));
 
             if (isset($reversedInPlace[$row->id])) {
-                $events->push($this->event($base, -$cents, $row->refunded_at ?? $row->paid_at ?? $row->created_at, $storageTz, $tz));
+                $events->push($this->event($base + ['fee_cents' => -$feeCents, 'fee_line_cents' => $own], -$cents, $row->refunded_at ?? $row->paid_at ?? $row->created_at, $storageTz, $tz));
             }
         }
 
         return $events;
+    }
+
+    private function orderFeeLineCents(Collection $rows): array
+    {
+        if (! \App\Support\SchemaSupport::hasColumn('payments', 'booking_fee_lines')) {
+            return [];
+        }
+
+        $orderRows = $rows->where('payable_type', Payment::TYPE_TICKET_ORDER);
+        $cents = [];
+
+        foreach ($orderRows as $row) {
+            $cents[(int) $row->id] = BookingFee::lineFeeCents($row->booking_fee_lines ?? null);
+        }
+
+        $missing = $orderRows
+            ->filter(fn ($row) => $this->isReversalRow($row) && $row->reverses_payment_id && ! array_key_exists((int) $row->reverses_payment_id, $cents))
+            ->map(fn ($row) => (int) $row->reverses_payment_id)
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($missing !== []) {
+            DB::table('payments')
+                ->whereIn('id', $missing)
+                ->get(['id', 'booking_fee_lines'])
+                ->each(function ($row) use (&$cents) {
+                    $cents[(int) $row->id] = BookingFee::lineFeeCents($row->booking_fee_lines);
+                });
+        }
+
+        return $cents;
     }
 
     public static function allocateCents(int $cents, array $weights): array
@@ -357,7 +395,7 @@ class DailyReceiptsService
         foreach ($events as $event) {
             if ($event['payable_type'] === Payment::TYPE_TICKET_ORDER && !empty($orderLines[$event['payable_id']])) {
                 $parts = $orderLines[$event['payable_id']];
-                $shares = self::allocateCents($event['cents'], array_map(fn ($part) => $part['weight'], $parts));
+                $shares = $this->orderEventShares($event, $parts);
 
                 foreach ($parts as $index => $part) {
                     $lines->push($this->itemLine($event, $part['type'], $part['name'], $shares[$index]));
@@ -371,6 +409,28 @@ class DailyReceiptsService
         }
 
         return $lines;
+    }
+
+    private function orderEventShares(array $event, array $parts): array
+    {
+        $weights = array_map(fn ($part) => $part['weight'], $parts);
+        $feeCents = (int) ($event['fee_cents'] ?? 0);
+        $lineFees = $event['fee_line_cents'] ?? null;
+
+        if ($feeCents === 0 || ! is_array($lineFees)) {
+            return self::allocateCents($event['cents'], $weights);
+        }
+
+        $feeWeights = array_map(fn ($part) => max(0, (int) ($lineFees[$part['key']] ?? 0)), $parts);
+
+        if (array_sum($feeWeights) <= 0) {
+            return self::allocateCents($event['cents'], $weights);
+        }
+
+        $amountShares = self::allocateCents($event['cents'] - $feeCents, $weights);
+        $feeShares = self::allocateCents($feeCents, $feeWeights);
+
+        return array_map(fn ($index) => ($amountShares[$index] ?? 0) + ($feeShares[$index] ?? 0), array_keys($parts));
     }
 
     private function itemLine(array $event, string $type, string $name, int $cents): array
@@ -445,18 +505,18 @@ class DailyReceiptsService
             ->leftJoin('attractions', 'attraction_purchases.attraction_id', '=', 'attractions.id')
             ->whereIn('attraction_purchases.ticket_order_id', $orderIds)
             ->orderBy('attraction_purchases.id')
-            ->get(['attraction_purchases.ticket_order_id', 'attraction_purchases.total_amount', DB::raw("COALESCE(attractions.name, 'Attraction') as name")])
+            ->get(['attraction_purchases.id', 'attraction_purchases.ticket_order_id', 'attraction_purchases.total_amount', DB::raw("COALESCE(attractions.name, 'Attraction') as name")])
             ->each(function ($row) use (&$lines) {
-                $lines[$row->ticket_order_id][] = ['type' => 'Attraction', 'name' => (string) $row->name, 'weight' => (int) round(((float) $row->total_amount) * 100)];
+                $lines[$row->ticket_order_id][] = ['type' => 'Attraction', 'name' => (string) $row->name, 'weight' => (int) round(((float) $row->total_amount) * 100), 'key' => Payment::TYPE_ATTRACTION_PURCHASE . ':' . $row->id];
             });
 
         DB::table('event_purchases')
             ->leftJoin('events', 'event_purchases.event_id', '=', 'events.id')
             ->whereIn('event_purchases.ticket_order_id', $orderIds)
             ->orderBy('event_purchases.id')
-            ->get(['event_purchases.ticket_order_id', 'event_purchases.total_amount', DB::raw("COALESCE(events.name, 'Event') as name")])
+            ->get(['event_purchases.id', 'event_purchases.ticket_order_id', 'event_purchases.total_amount', DB::raw("COALESCE(events.name, 'Event') as name")])
             ->each(function ($row) use (&$lines) {
-                $lines[$row->ticket_order_id][] = ['type' => 'Event', 'name' => (string) $row->name, 'weight' => (int) round(((float) $row->total_amount) * 100)];
+                $lines[$row->ticket_order_id][] = ['type' => 'Event', 'name' => (string) $row->name, 'weight' => (int) round(((float) $row->total_amount) * 100), 'key' => Payment::TYPE_EVENT_PURCHASE . ':' . $row->id];
             });
 
         return $lines;

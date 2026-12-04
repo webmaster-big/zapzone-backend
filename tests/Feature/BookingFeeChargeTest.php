@@ -9,6 +9,8 @@ use App\Models\Booking;
 use App\Models\Company;
 use App\Models\Customer;
 use App\Models\CustomerNotification;
+use App\Models\Event;
+use App\Models\EventPurchase;
 use App\Models\FeeSupport;
 use App\Models\Location;
 use App\Models\Notification;
@@ -18,6 +20,7 @@ use App\Models\Room;
 use App\Models\TicketOrder;
 use App\Models\User;
 use App\Services\Payments\AuthorizeNetGateway;
+use App\Support\BookingFee;
 use App\Support\CheckoutToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Routing\Middleware\ThrottleRequests;
@@ -25,10 +28,12 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
 use net\authorize\api\contract\v1 as AnetAPI;
 use net\authorize\api\controller as AnetController;
+use Tests\Support\DepositFees;
 use Tests\TestCase;
 
 class BookingFeeChargeTest extends TestCase
 {
+    use DepositFees;
     use RefreshDatabase;
 
     private BookingFeeGateway $gateway;
@@ -38,6 +43,8 @@ class BookingFeeChargeTest extends TestCase
     private Location $taylor;
 
     private Location $canton;
+
+    private array $taylorFees;
 
     private Package $package;
 
@@ -58,8 +65,10 @@ class BookingFeeChargeTest extends TestCase
         $this->app->instance(AuthorizeNetGateway::class, $this->gateway);
 
         $this->company = Company::create(['company_name' => 'Zap Zone', 'email' => 'owner@zapzone.test', 'phone' => '5551234567', 'address' => '1 Main St']);
-        $this->taylor = $this->location('Taylor', '3.50');
-        $this->canton = $this->location('Canton', '2.25');
+        $this->taylor = $this->location('Taylor');
+        $this->canton = $this->location('Canton');
+        $this->taylorFees = $this->depositFees($this->taylor, '3.50');
+        $this->depositFees($this->canton, '2.25');
 
         $this->room = Room::create(['location_id' => $this->taylor->id, 'name' => 'Party Room 1', 'capacity' => 30, 'is_available' => true]);
         $this->package = $this->package($this->taylor);
@@ -93,10 +102,10 @@ class BookingFeeChargeTest extends TestCase
         }
     }
 
-    private function location(string $name, string $rate): Location
+    private function location(string $name, ?Company $company = null): Location
     {
         $location = Location::create([
-            'company_id' => $this->company->id,
+            'company_id' => ($company ?? $this->company)->id,
             'name' => $name,
             'address' => '9751 Telegraph Rd',
             'city' => $name,
@@ -106,7 +115,6 @@ class BookingFeeChargeTest extends TestCase
             'email' => strtolower($name) . '@zapzone.test',
             'timezone' => 'America/Detroit',
             'is_active' => true,
-            'booking_fee_percent' => $rate,
         ]);
 
         AuthorizeNetAccount::create([
@@ -285,6 +293,7 @@ class BookingFeeChargeTest extends TestCase
         $payment = $this->paymentFor($bookingId);
         $this->assertSame('50.00', (string) $payment->amount, 'the payment keeps the deposit as its amount');
         $this->assertSame('1.75', (string) $payment->booking_fee);
+        $this->assertEquals([['fee_support_id' => $this->taylorFees[0]->id, 'fee_name' => 'Booking Fee', 'percent' => '3.50', 'amount' => 1.75]], $payment->booking_fee_lines, 'the fee is stored under its own name');
 
         $booking = Booking::findOrFail($bookingId);
         $this->assertSame('208.69', number_format((float) $booking->total_amount, 2, '.', ''), 'the order total is not changed by the fee');
@@ -333,7 +342,7 @@ class BookingFeeChargeTest extends TestCase
         $this->assertSame('6.56', number_format((float) Payment::where('payable_id', $bookingId)->where('payable_type', Payment::TYPE_BOOKING)->sum('booking_fee'), 2, '.', ''), 'the deposit and balance fees add up to the paid-in-full fee');
     }
 
-    public function test_each_location_charges_its_own_rate_and_a_zero_rate_changes_nothing(): void
+    public function test_each_location_charges_its_own_rate_and_an_inactive_fee_changes_nothing(): void
     {
         $cantonRoom = Room::create(['location_id' => $this->canton->id, 'name' => 'Canton Room', 'capacity' => 30, 'is_available' => true]);
         $cantonPackage = $this->package($this->canton);
@@ -347,7 +356,7 @@ class BookingFeeChargeTest extends TestCase
         $this->charge($cantonBooking, 50.00, 1.13, Payment::TYPE_BOOKING, $this->canton)->assertOk();
         $this->assertSame('51.13', $this->gateway->charged(), 'Canton charges 2.25%: $50.00 -> $1.13');
 
-        $this->taylor->update(['booking_fee_percent' => 0]);
+        FeeSupport::whereKey(array_map(fn (FeeSupport $fee) => $fee->id, $this->taylorFees))->update(['is_active' => false]);
         $taylorBooking = $this->createBooking(208.69, $this->feesOf(10.00, 11.25));
         $this->gateway->replies[] = $this->approved('60300000032');
         $this->charge($taylorBooking, 50.00, null)
@@ -356,6 +365,7 @@ class BookingFeeChargeTest extends TestCase
             ->assertJsonPath('charged_amount', 50);
         $this->assertSame(50, $this->gateway->chargedRaw(), 'with the fee off, the exact amount sent is charged as before');
         $this->assertSame('0.00', (string) $this->paymentFor($taylorBooking)->booking_fee);
+        $this->assertNull($this->paymentFor($taylorBooking)->booking_fee_lines);
     }
 
     public function test_staff_desk_card_payments_never_get_the_fee(): void
@@ -531,6 +541,10 @@ class BookingFeeChargeTest extends TestCase
         $this->charge($purchaseId, 10, 0.35, Payment::TYPE_ATTRACTION_PURCHASE)->assertOk();
 
         $this->assertSame('10.35', $this->gateway->charged());
+        $this->assertEquals(
+            [['fee_support_id' => $this->taylorFees[1]->id, 'fee_name' => 'Booking Fee', 'percent' => '3.50', 'amount' => 0.35]],
+            Payment::where('payable_type', Payment::TYPE_ATTRACTION_PURCHASE)->where('payable_id', $purchaseId)->firstOrFail()->booking_fee_lines
+        );
         $this->assertStringContainsString(
             'Total: $10.35 (including a $0.35 booking fee)',
             (string) CustomerNotification::where('customer_id', $customer->id)->where('title', 'Attraction Purchase Confirmed')->value('message')
@@ -739,27 +753,507 @@ class BookingFeeChargeTest extends TestCase
         $this->assertSame('1.75', (string) $voidRow->booking_fee);
     }
 
-    public function test_the_booking_site_reads_the_rate_and_staff_are_told_it_does_not_apply(): void
+    private function venuePackage(Location $location): Package
     {
-        $this->getJson("/api/booking-fee?location_id={$this->taylor->id}")
+        $package = Package::create([
+            'location_id' => $location->id,
+            'name' => 'Ultimate Party',
+            'description' => 'Party',
+            'category' => 'Birthday Parties',
+            'price' => 198.75,
+            'pricing_type' => 'base',
+            'min_participants' => 1,
+            'max_participants' => 30,
+            'duration' => 2,
+            'duration_unit' => 'hours',
+            'is_active' => true,
+        ]);
+
+        FeeSupport::create([
+            'company_id' => $location->company_id,
+            'location_id' => $location->id,
+            'fee_name' => 'Venue Fee',
+            'charge_type' => 'fee',
+            'fee_amount' => 5,
+            'fee_calculation_type' => 'percentage',
+            'fee_application_type' => 'additive',
+            'entity_type' => 'package',
+            'entity_ids' => [$package->id],
+            'applies_to_all' => false,
+            'is_active' => true,
+        ]);
+
+        return $package;
+    }
+
+    private function forEntity(string $type, int $id, float $basePrice, Location $location)
+    {
+        return $this->getJson('/api/fee-supports/for-entity?' . http_build_query([
+            'entity_type' => $type,
+            'entity_id' => $id,
+            'base_price' => $basePrice,
+            'location_id' => $location->id,
+        ]));
+    }
+
+    private function storedLines(Payment $payment): array
+    {
+        return array_map(fn (array $line) => [$line['fee_name'], $line['percent'], number_format((float) $line['amount'], 2, '.', '')], $payment->booking_fee_lines ?? []);
+    }
+
+    private function customer(string $email): Customer
+    {
+        return Customer::create([
+            'first_name' => 'Pat',
+            'last_name' => 'Cart',
+            'email' => $email,
+            'phone' => '3135550111',
+            'password' => Hash::make('secret-password'),
+            'status' => 'active',
+        ]);
+    }
+
+    private function cartOrder(Location $location, Customer $customer, string $reference): array
+    {
+        $order = TicketOrder::create([
+            'reference_number' => 'ORD' . now()->format('Ymd') . $reference,
+            'company_id' => $this->company->id,
+            'location_id' => $location->id,
+            'customer_id' => $customer->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => $customer->email,
+            'purchase_date' => now('America/Detroit')->toDateString(),
+            'item_count' => 2,
+            'ticket_count' => 3,
+            'subtotal' => 46,
+            'total_amount' => 46,
+            'amount_paid' => 0,
+            'payment_method' => 'authorize.net',
+            'status' => 'pending',
+        ]);
+        $attraction = Attraction::create([
+            'location_id' => $location->id,
+            'name' => 'Axe Throwing',
+            'description' => 'Throw axes',
+            'category' => 'Activities',
+            'price' => 10,
+            'duration' => 30,
+            'max_capacity' => 20,
+            'is_active' => true,
+        ]);
+        $line = AttractionPurchase::create([
+            'attraction_id' => $attraction->id,
+            'customer_id' => $customer->id,
+            'ticket_order_id' => $order->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => $customer->email,
+            'quantity' => 2,
+            'total_amount' => 20,
+            'amount_paid' => 0,
+            'payment_method' => 'authorize.net',
+            'status' => 'pending',
+            'purchase_date' => now()->toDateString(),
+        ]);
+        $event = Event::create([
+            'location_id' => $location->id,
+            'name' => 'Glow Night',
+            'date_type' => 'one_time',
+            'start_date' => now()->addDay()->toDateString(),
+            'time_start' => '18:00',
+            'time_end' => '22:00',
+            'interval_minutes' => 60,
+            'price' => 26,
+            'is_active' => true,
+        ]);
+        $eventLine = EventPurchase::create([
+            'reference_number' => 'EV' . uniqid(),
+            'event_id' => $event->id,
+            'ticket_order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'location_id' => $location->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => $customer->email,
+            'purchase_date' => now()->addDay()->toDateString(),
+            'purchase_time' => '18:00',
+            'quantity' => 1,
+            'total_amount' => 26,
+            'amount_paid' => 0,
+            'payment_method' => 'authorize.net',
+            'payment_status' => 'pending',
+            'status' => 'pending',
+        ]);
+
+        return [$order, $line, $eventLine];
+    }
+
+    private function portalShares(Customer $customer): array
+    {
+        $this->withHeader('Authorization', 'Bearer ' . $customer->createToken('portal')->plainTextToken);
+
+        return [
+            collect($this->getJson('/api/attraction-purchases/customer')->assertOk()->json('data.purchases'))->pluck('order_booking_fee', 'id')->all(),
+            collect($this->getJson('/api/event-purchases/customer')->assertOk()->json('data.purchases'))->pluck('order_booking_fee', 'id')->all(),
+        ];
+    }
+
+    public function test_the_requirement_example_with_a_five_percent_venue_fee(): void
+    {
+        $package = $this->venuePackage($this->taylor);
+
+        $this->forEntity('package', $package->id, 198.75, $this->taylor)
             ->assertOk()
-            ->assertJsonPath('data.percent', '3.50')
-            ->assertJsonPath('data.applies', true);
+            ->assertJsonPath('data.total', 208.69)
+            ->assertJsonCount(1, 'data.fees')
+            ->assertJsonPath('data.fees.0.fee_name', 'Venue Fee')
+            ->assertJsonPath('data.fees.0.fee_amount', 9.94)
+            ->assertJsonPath('data.payment_fees', [['fee_support_id' => $this->taylorFees[0]->id, 'fee_name' => 'Booking Fee', 'percent' => '3.50']])
+            ->assertJsonPath('data.payment_fees_apply', true);
 
-        $this->getJson("/api/booking-fee?location_id={$this->canton->id}")
-            ->assertJsonPath('data.percent', '2.25');
+        $bookingId = $this->createBooking(208.69, [['fee_name' => 'Venue Fee', 'fee_amount' => 9.94, 'fee_application_type' => 'additive']], ['package_id' => $package->id]);
 
-        $this->canton->update(['booking_fee_percent' => 0]);
-        $this->getJson("/api/booking-fee?location_id={$this->canton->id}")
-            ->assertJsonPath('data.percent', '0.00')
-            ->assertJsonPath('data.applies', false);
+        $this->gateway->replies[] = $this->approved('60300000091');
+        $this->charge($bookingId, 50.00, 1.75)
+            ->assertOk()
+            ->assertJsonPath('booking_fee', 1.75)
+            ->assertJsonPath('charged_amount', 51.75)
+            ->assertJsonPath('payment.booking_fee_lines.0.fee_name', 'Booking Fee');
+
+        $this->assertSame('51.75', $this->gateway->charged(), '$50.00 deposit plus the $1.75 fee');
+
+        $payment = $this->paymentFor($bookingId);
+        $this->assertSame('1.75', (string) $payment->booking_fee);
+        $this->assertSame([['Booking Fee', '3.50', '1.75']], $this->storedLines($payment));
+
+        $booking = Booking::findOrFail($bookingId);
+        $this->assertSame('208.69', number_format((float) $booking->total_amount, 2, '.', ''));
+        $this->assertSame('210.44', number_format((float) $booking->total_amount + (float) $payment->booking_fee, 2, '.', ''), 'the total with the fee is $210.44');
+        $this->assertSame('158.69', number_format((float) $booking->total_amount - (float) $booking->amount_paid, 2, '.', ''), '$158.69 remains');
+    }
+
+    public function test_two_venues_charge_their_own_percent(): void
+    {
+        $brighton = $this->location('Brighton');
+        $this->depositFees($brighton, '2.00');
+        $brightonRoom = Room::create(['location_id' => $brighton->id, 'name' => 'Brighton Room', 'capacity' => 30, 'is_available' => true]);
+        $brightonPackage = $this->package($brighton);
+
+        $taylorBooking = $this->createBooking(208.69, $this->feesOf(10.00, 11.25));
+        $brightonBooking = $this->createBooking(208.69, $this->feesOf(10.00, 11.25), [
+            'package_id' => $brightonPackage->id,
+            'location_id' => $brighton->id,
+            'room_id' => $brightonRoom->id,
+        ]);
+
+        $this->gateway->replies[] = $this->approved('60300000101');
+        $this->charge($taylorBooking, 50.00, 1.75)->assertOk();
+        $this->assertSame('51.75', $this->gateway->charged(), 'Taylor charges 3.5%');
+
+        $this->gateway->replies[] = $this->approved('60300000102');
+        $this->charge($brightonBooking, 50.00, 1.00, Payment::TYPE_BOOKING, $brighton)->assertOk();
+        $this->assertSame('51.00', $this->gateway->charged(), 'Brighton charges 2%');
+        $this->assertSame([['Booking Fee', '2.00', '1.00']], $this->storedLines($this->paymentFor($brightonBooking)));
+    }
+
+    public function test_two_fees_added_on_the_deposit_are_charged_and_stored_as_two_lines(): void
+    {
+        $cardFee = $this->depositFees($this->taylor, '1.00', ['package'], ['fee_name' => 'Card Fee'])[0];
+
+        $this->forEntity('package', $this->package->id, 187.44, $this->taylor)
+            ->assertJsonCount(2, 'data.payment_fees')
+            ->assertJsonPath('data.payment_fees.1.fee_support_id', $cardFee->id);
+
+        $bookingId = $this->createBooking(208.69, $this->feesOf(10.00, 11.25));
+
+        $this->charge($bookingId, 50.00, 1.75)->assertStatus(422)->assertJsonPath('booking_fee', 2.25);
+        $this->assertSame([], $this->gateway->sent, 'showing only one of the two fees is refused before the card is touched');
+
+        $bookingId = $this->createBooking(208.69, $this->feesOf(10.00, 11.25), ['booking_time' => '17:00']);
+        $this->gateway->replies[] = $this->approved('60300000111');
+        $this->charge($bookingId, 50.00, 2.25)->assertOk()->assertJsonPath('booking_fee', 2.25);
+
+        $this->assertSame('52.25', $this->gateway->charged());
+        $payment = $this->paymentFor($bookingId);
+        $this->assertSame('2.25', (string) $payment->booking_fee);
+        $this->assertSame([['Booking Fee', '3.50', '1.75'], ['Card Fee', '1.00', '0.50']], $this->storedLines($payment));
+    }
+
+    public function test_a_fee_shown_one_cent_lower_is_taken_off_the_last_stored_line(): void
+    {
+        $this->depositFees($this->taylor, '1.00', ['package'], ['fee_name' => 'Card Fee']);
+        $bookingId = $this->createBooking(208.69, $this->feesOf(10.00, 11.25));
+
+        $this->gateway->replies[] = $this->approved('60300000121');
+        $this->charge($bookingId, 50.00, 2.24)->assertOk()->assertJsonPath('booking_fee', 2.24);
+
+        $this->assertSame('52.24', $this->gateway->charged());
+        $payment = $this->paymentFor($bookingId);
+        $this->assertSame('2.24', (string) $payment->booking_fee);
+        $this->assertSame([['Booking Fee', '3.50', '1.75'], ['Card Fee', '1.00', '0.49']], $this->storedLines($payment), 'the lines add up to exactly what was charged');
+    }
+
+    public function test_a_cart_order_shares_the_payment_between_its_lines_before_each_fee(): void
+    {
+        $brighton = $this->location('Brighton');
+        [$attractionFee] = $this->depositFees($brighton, '3.50', ['attraction']);
+        [$eventFee] = $this->depositFees($brighton, '2.00', ['event'], ['fee_name' => 'Event Booking Fee']);
+        $customer = $this->customer('cart.split@example.com');
+
+        $order = TicketOrder::create([
+            'reference_number' => 'ORD' . now()->format('Ymd') . 'SPLIT1',
+            'company_id' => $this->company->id,
+            'location_id' => $brighton->id,
+            'customer_id' => $customer->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => 'cart.split@example.com',
+            'purchase_date' => now('America/Detroit')->toDateString(),
+            'item_count' => 2,
+            'ticket_count' => 3,
+            'subtotal' => 46,
+            'total_amount' => 46,
+            'amount_paid' => 0,
+            'payment_method' => 'authorize.net',
+            'status' => 'pending',
+        ]);
+        $attraction = Attraction::create([
+            'location_id' => $brighton->id,
+            'name' => 'Axe Throwing',
+            'description' => 'Throw axes',
+            'category' => 'Activities',
+            'price' => 10,
+            'duration' => 30,
+            'max_capacity' => 20,
+            'is_active' => true,
+        ]);
+        $line = AttractionPurchase::create([
+            'attraction_id' => $attraction->id,
+            'customer_id' => $customer->id,
+            'ticket_order_id' => $order->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => 'cart.split@example.com',
+            'quantity' => 2,
+            'total_amount' => 20,
+            'amount_paid' => 0,
+            'payment_method' => 'authorize.net',
+            'status' => 'pending',
+            'purchase_date' => now()->toDateString(),
+        ]);
+        $event = Event::create([
+            'location_id' => $brighton->id,
+            'name' => 'Glow Night',
+            'date_type' => 'one_time',
+            'start_date' => now()->addDay()->toDateString(),
+            'time_start' => '18:00',
+            'time_end' => '22:00',
+            'interval_minutes' => 60,
+            'price' => 26,
+            'is_active' => true,
+        ]);
+        $eventLine = EventPurchase::create([
+            'reference_number' => 'EV' . uniqid(),
+            'event_id' => $event->id,
+            'ticket_order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'location_id' => $brighton->id,
+            'guest_name' => 'Pat Cart',
+            'guest_email' => 'cart.split@example.com',
+            'purchase_date' => now()->addDay()->toDateString(),
+            'purchase_time' => '18:00',
+            'quantity' => 1,
+            'total_amount' => 26,
+            'amount_paid' => 0,
+            'payment_method' => 'authorize.net',
+            'payment_status' => 'pending',
+            'status' => 'pending',
+        ]);
+
+        $this->gateway->replies[] = $this->approved('60300000131');
+        $this->charge($order->id, 46.00, 1.22, Payment::TYPE_TICKET_ORDER, $brighton)
+            ->assertOk()
+            ->assertJsonPath('booking_fee', 1.22);
+
+        $this->assertSame('47.22', $this->gateway->charged(), '3.5% of the $20.00 attraction plus 2% of the $26.00 event');
+        $payment = Payment::where('payable_type', Payment::TYPE_TICKET_ORDER)->where('payable_id', $order->id)->firstOrFail();
+        $this->assertSame('1.22', (string) $payment->booking_fee);
+        $this->assertSame([$attractionFee->id, $eventFee->id], array_column($payment->booking_fee_lines, 'fee_support_id'));
+        $this->assertSame([['Booking Fee', '3.50', '0.70'], ['Event Booking Fee', '2.00', '0.52']], $this->storedLines($payment));
+        $this->assertEquals([["attraction_purchase:{$line->id}" => 0.70], ["event_purchase:{$eventLine->id}" => 0.52]], array_column($payment->booking_fee_lines, 'by_line'), 'each fee is stored against the item it was charged on');
+        $this->assertSame('46.00', number_format((float) $payment->amount, 2, '.', ''), 'the order is paid in full and the fee is on top');
+
+        [$attractions, $events] = $this->portalShares($customer);
+        $this->assertEquals(0.70, $attractions[$line->id], 'the attraction shows its own 3.5% fee, not a share of $1.22 by price');
+        $this->assertEquals(0.52, $events[$eventLine->id], 'the event shows its own 2% fee');
+    }
+
+    public function test_a_cart_item_without_a_payment_fee_carries_none_of_the_order_fee(): void
+    {
+        $brighton = $this->location('Brighton');
+        [$attractionFee] = $this->depositFees($brighton, '3.50', ['attraction']);
+        $customer = $this->customer('cart.nofee@example.com');
+        [$order, $line, $eventLine] = $this->cartOrder($brighton, $customer, 'NOFEE1');
+
+        $this->gateway->replies[] = $this->approved('60300000151');
+        $this->charge($order->id, 46.00, 0.70, Payment::TYPE_TICKET_ORDER, $brighton)
+            ->assertOk()
+            ->assertJsonPath('booking_fee', 0.7);
+
+        $this->assertSame('46.70', $this->gateway->charged(), '3.5% of the $20.00 attraction; the $26.00 event has no payment fee');
+        $payment = Payment::where('payable_type', Payment::TYPE_TICKET_ORDER)->where('payable_id', $order->id)->firstOrFail();
+        $this->assertSame('0.70', (string) $payment->booking_fee);
+        $this->assertSame([$attractionFee->id], array_column($payment->booking_fee_lines, 'fee_support_id'));
+        $this->assertEquals(["attraction_purchase:{$line->id}" => 0.70], $payment->booking_fee_lines[0]['by_line'], 'the fee is stored against the attraction only');
+
+        [$attractions, $events] = $this->portalShares($customer);
+        $this->assertEquals(0.70, $attractions[$line->id], 'the attraction carries the whole fee');
+        $this->assertEquals(0, $events[$eventLine->id], 'the event has no payment fee, so it carries none of the order fee');
+
+        $today = now('America/Detroit')->toDateString();
+        $byItem = app(\App\Services\DailyReceiptsService::class)->daily([$brighton->id], $today, $today, 'item');
+        $rows = collect(collect($byItem['days'])->firstWhere('date', $today)['rows'] ?? []);
+        $collected = fn (?array $row) => $row === null ? null : round(($row['online'] ?? 0) + ($row['in_store'] ?? 0) + ($row['unclassified'] ?? 0), 2);
+        $this->assertEquals(20.70, $collected($rows->firstWhere('type', 'Attraction')), 'daily receipts by item put the whole fee on the attraction');
+        $this->assertEquals(26.00, $collected($rows->firstWhere('type', 'Event')), 'and none of it on the event');
+    }
+
+    public function test_an_older_cart_payment_without_stored_fee_lines_is_still_split_by_item_price(): void
+    {
+        $customer = $this->customer('cart.older@example.com');
+        [$order, $line, $eventLine] = $this->cartOrder($this->taylor, $customer, 'OLDER1');
+        $attractionKey = "attraction_purchase:{$line->id}";
+        $eventKey = "event_purchase:{$eventLine->id}";
+
+        Payment::create([
+            'location_id' => $this->taylor->id,
+            'amount' => 23,
+            'booking_fee' => 0.81,
+            'currency' => 'USD',
+            'method' => 'authorize.net',
+            'status' => 'completed',
+            'transaction_id' => 'TXN-ORDER-OLDER',
+            'payable_type' => Payment::TYPE_TICKET_ORDER,
+            'payable_id' => $order->id,
+            'paid_at' => now()->subDay(),
+        ]);
+
+        $this->assertNull(Payment::where('transaction_id', 'TXN-ORDER-OLDER')->firstOrFail()->booking_fee_lines);
+        $this->assertEquals([$order->id => [$attractionKey => 35, $eventKey => 46]], BookingFee::orderFeeWeights([$order->id]), 'the $0.81 is split by item price, $20.00 and $26.00, as before');
+
+        [$attractions, $events] = $this->portalShares($customer);
+        $this->assertEquals(0.35, $attractions[$line->id]);
+        $this->assertEquals(0.46, $events[$eventLine->id]);
+
+        Payment::create([
+            'location_id' => $this->taylor->id,
+            'amount' => 23,
+            'booking_fee' => 0.46,
+            'booking_fee_lines' => [['fee_support_id' => $this->taylorFees[2]->id, 'fee_name' => 'Booking Fee', 'percent' => '3.50', 'amount' => 0.46, 'by_line' => [$eventKey => 0.46]]],
+            'currency' => 'USD',
+            'method' => 'authorize.net',
+            'status' => 'completed',
+            'transaction_id' => 'TXN-ORDER-NEWER',
+            'payable_type' => Payment::TYPE_TICKET_ORDER,
+            'payable_id' => $order->id,
+            'paid_at' => now(),
+        ]);
+
+        $this->assertEquals([$order->id => [$attractionKey => 35, $eventKey => 92]], BookingFee::orderFeeWeights([$order->id]), 'a newer payment adds the fee it stored for each item; the older one keeps its split by price');
+
+        [$attractions, $events] = $this->portalShares($customer);
+        $this->assertEquals(0.35, $attractions[$line->id]);
+        $this->assertEquals(0.92, $events[$eventLine->id]);
+    }
+
+    public function test_a_company_wide_fee_applies_at_every_location_of_its_company_only(): void
+    {
+        [$companyWide] = $this->depositFees($this->taylor, '1.00', ['package'], ['location_id' => null, 'fee_name' => 'Online Fee']);
+
+        $cantonRoom = Room::create(['location_id' => $this->canton->id, 'name' => 'Canton Room', 'capacity' => 30, 'is_available' => true]);
+        $cantonPackage = $this->package($this->canton);
+
+        $this->forEntity('package', $this->package->id, 187.44, $this->taylor)
+            ->assertJsonPath('data.payment_fees.1.fee_support_id', $companyWide->id);
+        $this->forEntity('package', $cantonPackage->id, 187.44, $this->canton)
+            ->assertJsonPath('data.payment_fees.1.fee_support_id', $companyWide->id);
+
+        $cantonBooking = $this->createBooking(208.69, $this->feesOf(10.00, 11.25), [
+            'package_id' => $cantonPackage->id,
+            'location_id' => $this->canton->id,
+            'room_id' => $cantonRoom->id,
+        ]);
+        $this->gateway->replies[] = $this->approved('60300000141');
+        $this->charge($cantonBooking, 50.00, 1.63, Payment::TYPE_BOOKING, $this->canton)->assertOk();
+        $this->assertSame('51.63', $this->gateway->charged(), 'Canton 2.25% ($1.13) plus the company-wide 1% ($0.50)');
+        $this->assertSame([['Booking Fee', '2.25', '1.13'], ['Online Fee', '1.00', '0.50']], $this->storedLines($this->paymentFor($cantonBooking)));
+
+        $other = Company::create(['company_name' => 'Other Co', 'email' => 'o@other.test', 'phone' => '5550000000', 'address' => '9 Elm St']);
+        $flint = $this->location('Flint', $other);
+        $flintAttraction = Attraction::create([
+            'location_id' => $flint->id,
+            'name' => 'Laser Tag',
+            'description' => 'Tag',
+            'category' => 'Activities',
+            'price' => 10,
+            'duration' => 30,
+            'max_capacity' => 20,
+            'is_active' => true,
+        ]);
+        FeeSupport::create([
+            'company_id' => $this->company->id,
+            'location_id' => null,
+            'fee_name' => 'Online Fee',
+            'charge_type' => 'fee',
+            'fee_amount' => 1,
+            'fee_calculation_type' => 'percentage',
+            'fee_application_type' => 'additive',
+            'entity_type' => 'attraction',
+            'entity_ids' => [],
+            'applies_to_all' => true,
+            'add_on_deposit' => true,
+            'is_active' => true,
+        ]);
+
+        $this->forEntity('attraction', $flintAttraction->id, 10, $flint)
+            ->assertJsonPath('data.payment_fees', [])
+            ->assertJsonPath('data.payment_fees_apply', false);
+
+        $purchaseId = (int) $this->postJson('/api/attraction-purchases', [
+            'attraction_id' => $flintAttraction->id,
+            'guest_name' => 'Flint Guest',
+            'guest_email' => 'flint@example.com',
+            'quantity' => 1,
+            'total_amount' => 10,
+            'amount_paid' => 10,
+            'purchase_date' => now()->toDateString(),
+            'scheduled_date' => now()->addDay()->toDateString(),
+            'scheduled_time' => '18:00',
+            'payment_method' => 'authorize.net',
+        ])->assertStatus(201)->json('data.id');
+
+        $this->gateway->replies[] = $this->approved('60300000142');
+        $this->charge($purchaseId, 10, null, Payment::TYPE_ATTRACTION_PURCHASE, $flint)
+            ->assertOk()
+            ->assertJsonPath('booking_fee', 0);
+        $this->assertSame(10, $this->gateway->chargedRaw(), 'another company never picks up this company\'s fee');
+    }
+
+    public function test_the_booking_site_reads_the_fees_added_on_the_deposit_and_staff_are_told_they_do_not_apply(): void
+    {
+        $this->forEntity('package', $this->package->id, 187.44, $this->taylor)
+            ->assertOk()
+            ->assertJsonPath('data.total', 208.69)
+            ->assertJsonCount(2, 'data.fees')
+            ->assertJsonPath('data.payment_fees', [['fee_support_id' => $this->taylorFees[0]->id, 'fee_name' => 'Booking Fee', 'percent' => '3.50']])
+            ->assertJsonPath('data.payment_fees_apply', true);
+
+        $this->forEntity('package', $this->package->id, 187.44, $this->canton)
+            ->assertJsonCount(1, 'data.payment_fees')
+            ->assertJsonPath('data.payment_fees.0.percent', '3.50');
 
         $this->actingAs($this->staff($this->taylor), 'sanctum');
-        $this->getJson("/api/booking-fee?location_id={$this->taylor->id}")
-            ->assertJsonPath('data.percent', '3.50')
-            ->assertJsonPath('data.applies', false);
+        $this->forEntity('package', $this->package->id, 187.44, $this->taylor)
+            ->assertJsonPath('data.payment_fees.0.percent', '3.50')
+            ->assertJsonPath('data.payment_fees_apply', false);
 
-        $this->getJson('/api/booking-fee')->assertStatus(422);
+        $this->getJson("/api/booking-fee?location_id={$this->taylor->id}")->assertNotFound();
     }
 }
 

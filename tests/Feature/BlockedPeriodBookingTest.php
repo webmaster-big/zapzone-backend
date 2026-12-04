@@ -1408,6 +1408,9 @@ class BlockedPeriodBookingTest extends TestCase
         $this->as($this->attendant)->postJson('/api/ticket-orders/quote', ['items' => $order['items']])
             ->assertOk();
 
+        $this->as($this->attendant)->postJson('/api/ticket-orders/quote', ['items' => $order['items'], 'respect_blocked_periods' => true])
+            ->assertStatus(422);
+
         $this->asGuest()->postJson('/api/ticket-orders/quote', ['items' => $order['items']])
             ->assertStatus(422);
 

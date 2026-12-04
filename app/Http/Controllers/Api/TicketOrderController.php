@@ -51,10 +51,17 @@ class TicketOrderController extends Controller
     {
         $validated = $request->validate($this->cartRules());
 
-        $this->orders->allowBlockedPeriods(app(\App\Services\AvailabilityBlockGuard::class)->isStaff($request));
+        $this->orders->allowBlockedPeriods(
+            ! $request->boolean('respect_blocked_periods')
+            && app(\App\Services\AvailabilityBlockGuard::class)->isStaff($request)
+        );
 
         try {
-            return response()->json(['success' => true, 'data' => $this->orders->quote($validated['items'])]);
+            $quote = $this->orders->quote($validated['items']);
+            $quote['payment_fees_apply'] = ! app(\App\Services\AddOnRuleService::class)->isStaff($request->user('sanctum'))
+                && collect($quote['lines'])->contains(fn (array $line) => ! empty($line['payment_fees']));
+
+            return response()->json(['success' => true, 'data' => $quote, 'payment_fees_apply' => $quote['payment_fees_apply']]);
         } catch (\Illuminate\Database\QueryException $e) {
             Log::error('Order quote failed on the database', ['error' => $e->getMessage()]);
 
@@ -809,6 +816,7 @@ class TicketOrderController extends Controller
                     'method' => $payment->method,
                     'amount' => $payment->amount,
                     'booking_fee' => $payment->booking_fee,
+                    'booking_fee_lines' => $payment->booking_fee_lines,
                     'card_type' => $payment->card_type,
                     'card_last_four' => $payment->card_last_four,
                     'card_label' => $payment->card_label,

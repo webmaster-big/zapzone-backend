@@ -30,7 +30,7 @@ class Payment extends Model
                 $payment->channel = self::channelFor($payment);
             }
 
-            foreach (['recorded_by', 'reverses_payment_id', 'external_reference', 'booking_fee'] as $column) {
+            foreach (['recorded_by', 'reverses_payment_id', 'external_reference', 'booking_fee', 'booking_fee_lines'] as $column) {
                 if (array_key_exists($column, $payment->getAttributes()) && !\App\Support\SchemaSupport::hasColumn('payments', $column)) {
                     unset($payment->{$column});
                 }
@@ -124,6 +124,7 @@ class Payment extends Model
         'transaction_id',
         'amount',
         'booking_fee',
+        'booking_fee_lines',
         'payment_kind',
         'currency',
         'method',
@@ -150,6 +151,7 @@ class Payment extends Model
     protected $casts = [
         'amount' => 'decimal:2',
         'booking_fee' => 'decimal:2',
+        'booking_fee_lines' => 'array',
         'paid_at' => 'datetime',
         'refunded_at' => 'datetime',
         'terms_accepted' => 'boolean',
@@ -158,7 +160,13 @@ class Payment extends Model
 
     public static function listColumns(string $columns): string
     {
-        return \App\Support\SchemaSupport::hasColumn('payments', 'booking_fee') ? $columns . ',booking_fee' : $columns;
+        foreach (['booking_fee', 'booking_fee_lines'] as $column) {
+            if (\App\Support\SchemaSupport::hasColumn('payments', $column)) {
+                $columns .= ',' . $column;
+            }
+        }
+
+        return $columns;
     }
 
     public function getCardLabelAttribute(): ?string

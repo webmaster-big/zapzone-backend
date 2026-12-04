@@ -239,7 +239,6 @@ Route::post('special-pricings/check-date', [SpecialPricingController::class, 'ch
 Route::get('special-pricings/upcoming-dates', [SpecialPricingController::class, 'getUpcomingDates']); // include
 Route::get('special-pricings/deals', [SpecialPricingController::class, 'deals']); // include
 Route::get('fee-supports/for-entity', [FeeSupportController::class, 'getForEntity']); // include
-Route::get('booking-fee', [\App\Http\Controllers\Api\BookingFeeController::class, 'show']);
 
 Route::post('promos/validate-code', [PromoController::class, 'validateByCode'])->middleware('throttle:discount-code-validate'); // include
 Route::post('gift-cards/validate-code', [GiftCardController::class, 'validateByCode'])->middleware('throttle:discount-code-validate'); // include

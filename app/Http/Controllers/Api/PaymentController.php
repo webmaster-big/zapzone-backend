@@ -2279,6 +2279,7 @@ class PaymentController extends Controller
         $staffPayer = app(\App\Services\AddOnRuleService::class)->isStaff($request->user('sanctum'));
         $freshOnlineCheckout = false;
         $bookingFee = 0.0;
+        $bookingFeeLines = [];
         $chargeAmount = $request->amount;
 
         try {
@@ -2384,18 +2385,14 @@ class PaymentController extends Controller
                 }
 
                 if (! $staffPayer && in_array((string) $request->payable_type, BookingFee::PAYABLE_TYPES, true)) {
-                    $feePercent = BookingFee::percentFor(Location::find($payableLocationId ?? $request->location_id));
-
-                    if ((float) $feePercent > 0) {
-                        $bookingFee = BookingFee::cents(
-                            BookingFee::baseCents(
-                                BookingFee::toCents($request->amount),
-                                BookingFee::preFeeTotalCents($duePayable->total_amount, $duePayable->applied_fees ?? null),
-                                BookingFee::toCents($settled)
-                            ),
-                            $feePercent
-                        ) / 100;
-                    }
+                    $paymentFees = BookingFee::forPayable(
+                        (string) $request->payable_type,
+                        $duePayable,
+                        BookingFee::toCents($request->amount),
+                        BookingFee::toCents($settled)
+                    );
+                    $bookingFee = $paymentFees['total_cents'] / 100;
+                    $bookingFeeLines = $paymentFees['fees'];
                 }
 
                 $existingPayment = Payment::where('payable_id', $request->payable_id)
@@ -2469,6 +2466,7 @@ class PaymentController extends Controller
             }
 
             $bookingFee = min($shownFeeCents, $serverFeeCents) / 100;
+            $bookingFeeLines = BookingFee::chargedLines($bookingFeeLines, min($shownFeeCents, $serverFeeCents));
             $chargeAmount = $bookingFee > 0 ? round((float) $request->amount + $bookingFee, 2) : $request->amount;
 
             $account = AuthorizeNetAccount::where('location_id', $request->location_id)
@@ -2758,6 +2756,7 @@ class PaymentController extends Controller
                         'recorded_by' => $staffPayer ? $request->user('sanctum')?->id : null,
                         'amount' => $request->amount,
                         'booking_fee' => $bookingFee,
+                        'booking_fee_lines' => $bookingFee > 0 ? $bookingFeeLines : null,
                         'currency' => 'USD',
                         'method' => 'authorize.net',
                         'status' => 'completed',

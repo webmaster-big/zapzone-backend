@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Services\Accounting\PaymentKindLedger;
+use App\Support\BookingFee;
 use App\Support\VenueCategory;
 use App\Support\SchemaSupport;
 
@@ -1352,9 +1353,17 @@ class AccountingReportService
                 });
         }
 
+        $feeWeights = BookingFee::orderFeeWeights(array_keys(array_filter($orderCents['booking_fee'])));
+
         foreach ($orderCents as $part => $byOrder) {
             foreach ($byOrder as $orderId => $cents) {
-                foreach (DailyReceiptsService::allocateCents((int) $cents, $linesByOrder[(int) $orderId] ?? []) as $key => $share) {
+                $weights = $linesByOrder[(int) $orderId] ?? [];
+
+                if ($part === 'booking_fee') {
+                    $weights = BookingFee::feeWeightsFor($feeWeights[(int) $orderId] ?? null, $weights);
+                }
+
+                foreach (DailyReceiptsService::allocateCents((int) $cents, $weights) as $key => $share) {
                     [$lineType, $lineId] = explode(':', $key);
 
                     if ($lineType === $payableType && isset($wanted[(int) $lineId])) {

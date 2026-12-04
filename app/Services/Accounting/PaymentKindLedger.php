@@ -4,6 +4,7 @@ namespace App\Services\Accounting;
 
 use App\Models\Payment;
 use App\Services\DailyReceiptsService;
+use App\Support\BookingFee;
 use App\Support\CardBrand;
 use App\Support\SchemaSupport;
 use Illuminate\Support\Facades\DB;
@@ -147,6 +148,7 @@ final class PaymentKindLedger
                 'fee_cents' => $feeCents,
                 'reversed_cents' => min($reversedCents, $amountCents),
                 'reversed_fee_cents' => min($reversedFeeCents, $feeCents),
+                'fee_line_cents' => BookingFee::lineFeeCents($row->booking_fee_lines ?? null),
                 'card_label' => CardBrand::label($row->card_type ?? null, $row->card_last_four ?? null),
                 'transaction_id' => $row->transaction_id,
                 'reversals' => $reversals,
@@ -164,10 +166,13 @@ final class PaymentKindLedger
             'reversed' => $payment['reversed_cents'],
             'reversed_fee' => $payment['reversed_fee_cents'],
         ];
+        $feeLines = BookingFee::feeWeightsFor($payment['fee_line_cents'] ?? null, $lines);
         $shares = [];
 
         foreach ($parts as $part => $cents) {
-            foreach (DailyReceiptsService::allocateCents($cents, $lines) as $lineKey => $share) {
+            $weights = in_array($part, ['fee', 'reversed_fee'], true) ? $feeLines : $lines;
+
+            foreach (DailyReceiptsService::allocateCents($cents, $weights) as $lineKey => $share) {
                 $shares[$lineKey][$part] = $share;
             }
         }
@@ -205,6 +210,7 @@ final class PaymentKindLedger
     {
         $columns = ['id', 'payable_type', 'payable_id', 'amount', 'status', 'method', 'transaction_id', 'paid_at', 'refunded_at', 'created_at', 'card_type', 'card_last_four'];
         $columns[] = SchemaSupport::hasColumn('payments', 'booking_fee') ? 'booking_fee' : DB::raw('0 as booking_fee');
+        $columns[] = SchemaSupport::hasColumn('payments', 'booking_fee_lines') ? 'booking_fee_lines' : DB::raw('NULL as booking_fee_lines');
         $columns[] = SchemaSupport::hasColumn('payments', 'channel') ? 'channel' : DB::raw('NULL as channel');
         $columns[] = SchemaSupport::hasColumn('payments', 'payment_kind') ? 'payment_kind' : DB::raw('NULL as payment_kind');
         $columns[] = SchemaSupport::hasColumn('payments', 'reverses_payment_id') ? 'reverses_payment_id' : DB::raw('NULL as reverses_payment_id');

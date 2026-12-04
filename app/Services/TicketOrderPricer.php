@@ -8,6 +8,7 @@ use App\Models\Attraction;
 use App\Models\Event;
 use App\Models\FeeSupport;
 use App\Models\SpecialPricing;
+use App\Support\BookingFee;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Log;
 use RuntimeException;
@@ -218,6 +219,7 @@ class TicketOrderPricer
             'applied_discounts' => $this->namedDiscounts($pricing['discounts_applied']),
             'fee_total' => $feeTotal,
             'applied_fees' => $fees['fees'],
+            'payment_fees' => BookingFee::ratesFor(FeeSupport::ENTITY_ATTRACTION, (int) $attraction->id, $locationId),
             'total_amount' => round($baseSubtotal - $discountTotal + $addOns['total'] + $feeTotal, 2),
             'scheduled_date' => $scheduledDate?->toDateString(),
             'scheduled_time' => $scheduledTime,
@@ -315,6 +317,7 @@ class TicketOrderPricer
             'applied_discounts' => $this->namedDiscounts($pricing['discounts_applied']),
             'fee_total' => $feeTotal,
             'applied_fees' => $fees['fees'],
+            'payment_fees' => BookingFee::ratesFor(FeeSupport::ENTITY_EVENT, (int) $event->id, $locationId),
             'total_amount' => round($baseSubtotal - $discountTotal + $addOns['total'] + $feeTotal, 2),
             'scheduled_date' => $scheduledDate?->toDateString(),
             'scheduled_time' => $item['scheduled_time'] ?? null,

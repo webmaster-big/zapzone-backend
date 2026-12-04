@@ -224,20 +224,9 @@ class LocationController extends Controller
             'timezone' => 'sometimes|string|max:50',
             'is_active' => 'boolean',
             'show_on_main_page' => 'sometimes|required|boolean',
-            'booking_fee_percent' => 'sometimes|required|numeric|min:0|max:' . \App\Support\BookingFee::MAX_PERCENT . '|decimal:0,2',
         ], [
             'review_url.url' => 'Enter the full review link, starting with https://',
-            'booking_fee_percent.max' => 'The booking fee can be at most ' . \App\Support\BookingFee::MAX_PERCENT . '%.',
-            'booking_fee_percent.decimal' => 'Use at most two decimals for the booking fee, like 3.5 or 3.25.',
         ]);
-
-        if (array_key_exists('booking_fee_percent', $validated) && ! in_array(\App\Http\Middleware\EnsureStaff::effectiveRole($authUser), ['company_admin', 'admin'], true)) {
-            return response()->json(['success' => false, 'message' => 'Only a company admin can change the booking fee.'], 403);
-        }
-
-        if (!\App\Support\SchemaSupport::hasColumn('locations', 'booking_fee_percent')) {
-            unset($validated['booking_fee_percent']);
-        }
 
         if (!\App\Support\SchemaSupport::hasColumn('locations', 'review_url')) {
             unset($validated['review_url']);
@@ -264,7 +253,7 @@ class LocationController extends Controller
             $previousLogoPath = $location->logo_path;
         }
 
-        $trackFields = ['name', 'slug', 'address', 'city', 'state', 'zip_code', 'latitude', 'longitude', 'phone', 'email', 'review_url', 'logo_path', 'timezone', 'is_active', 'show_on_main_page', 'booking_fee_percent'];
+        $trackFields = ['name', 'slug', 'address', 'city', 'state', 'zip_code', 'latitude', 'longitude', 'phone', 'email', 'review_url', 'logo_path', 'timezone', 'is_active', 'show_on_main_page'];
         $oldValues = array_intersect_key($location->toArray(), array_flip($trackFields));
 
         // A coordinate typed in by a person is recorded as manual, so the geocoder's own

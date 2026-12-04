@@ -2,9 +2,11 @@
 
 namespace App\Models;
 
+use App\Support\SchemaSupport;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Collection;
 
 class FeeSupport extends Model
 {
@@ -21,6 +23,7 @@ class FeeSupport extends Model
         'entity_ids',
         'entity_type',
         'applies_to_all',
+        'add_on_deposit',
         'is_active',
     ];
 
@@ -28,6 +31,7 @@ class FeeSupport extends Model
         'fee_amount' => 'decimal:2',
         'entity_ids' => 'array',
         'applies_to_all' => 'boolean',
+        'add_on_deposit' => 'boolean',
         'is_active' => 'boolean',
     ];
 
@@ -44,6 +48,13 @@ class FeeSupport extends Model
     const ENTITY_ATTRACTION = 'attraction';
     const ENTITY_EVENT = 'event';
     const ENTITY_MEMBERSHIP = 'membership';
+
+    const PAYMENT_FEE_ENTITY_TYPES = [self::ENTITY_PACKAGE, self::ENTITY_ATTRACTION, self::ENTITY_EVENT];
+
+    public static function hasDepositColumn(): bool
+    {
+        return SchemaSupport::hasColumn('fee_supports', 'add_on_deposit');
+    }
 
     public function company(): BelongsTo
     {
@@ -163,16 +174,53 @@ class FeeSupport extends Model
         $query = static::active()
             ->where('entity_type', $entityType);
 
+        if (static::hasDepositColumn()) {
+            $query->where('add_on_deposit', false);
+        }
+
         if ($locationId) {
             $query->where(function ($q) use ($locationId) {
                 $q->where('location_id', $locationId)
                     ->orWhereNull('location_id');
             });
+
+            $companyId = Location::whereKey($locationId)->value('company_id');
+
+            if ($companyId !== null) {
+                $query->where('company_id', $companyId);
+            }
         }
 
         return $query->get()->filter(function ($fee) use ($entityId) {
             return $fee->appliesToEntity($entityId);
         })->values();
+    }
+
+    public static function paymentFeesFor(string $entityType, int $entityId, ?int $locationId): Collection
+    {
+        if (! $locationId || ! static::hasDepositColumn() || ! in_array($entityType, self::PAYMENT_FEE_ENTITY_TYPES, true)) {
+            return collect();
+        }
+
+        $companyId = Location::whereKey($locationId)->value('company_id');
+
+        if ($companyId === null) {
+            return collect();
+        }
+
+        return static::active()
+            ->where('entity_type', $entityType)
+            ->where('add_on_deposit', true)
+            ->where('fee_calculation_type', self::CALCULATION_PERCENTAGE)
+            ->where('company_id', $companyId)
+            ->where(function ($q) use ($locationId) {
+                $q->where('location_id', $locationId)
+                    ->orWhereNull('location_id');
+            })
+            ->orderBy('id')
+            ->get()
+            ->filter(fn (FeeSupport $fee) => $fee->appliesToEntity($entityId))
+            ->values();
     }
 
     public static function getFullPriceBreakdown(string $entityType, int $entityId, float $basePrice, ?int $locationId = null): array

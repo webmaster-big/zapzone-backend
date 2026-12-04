@@ -61,7 +61,6 @@ class BookingFeeReceiptTest extends TestCase
             'zip_code' => '48180',
             'phone' => '3132999690',
             'email' => 'taylor@zapzone.test',
-            'booking_fee_percent' => '3.50',
         ]);
         DefaultEmailNotificationSeeder::seedForCompany($this->company);
     }

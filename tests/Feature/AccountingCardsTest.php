@@ -46,7 +46,6 @@ class AccountingCardsTest extends TestCase
             'email' => 'taylor@zapzone.test',
             'timezone' => 'America/Detroit',
             'is_active' => true,
-            'booking_fee_percent' => '3.50',
         ]);
         $this->admin = $this->staff('owner@zapzone.test', 'company_admin');
         $this->today = now('America/Detroit')->toDateString();
@@ -294,6 +293,57 @@ class AccountingCardsTest extends TestCase
         $this->assertEquals(0.70, $activities['payments'][0]['in_report_fee']);
         $this->assertEquals(50.00, $activities['payments'][0]['amount']);
         $this->assertSame($order->reference_number, $activities['payments'][0]['reference']);
+    }
+
+    public function test_a_cart_item_without_a_payment_fee_gets_none_of_the_order_fee(): void
+    {
+        $attraction = Attraction::create(['location_id' => $this->location->id, 'name' => 'Axe Throwing', 'description' => 'Axes', 'category' => 'Activities', 'price' => 20, 'duration' => 30, 'max_capacity' => 20, 'status' => 'active', 'is_active' => true]);
+        $event = Event::create(['location_id' => $this->location->id, 'name' => 'Glow Night', 'date_type' => 'one_time', 'start_date' => now()->addDay()->toDateString(), 'time_start' => '18:00', 'time_end' => '22:00', 'interval_minutes' => 60, 'price' => 15, 'is_active' => true]);
+
+        $order = TicketOrder::create([
+            'reference_number' => 'ORD' . uniqid(),
+            'company_id' => $this->company->id,
+            'location_id' => $this->location->id,
+            'guest_name' => 'Order Guest',
+            'guest_email' => 'order@example.test',
+            'purchase_date' => $this->today,
+            'item_count' => 2,
+            'ticket_count' => 3,
+            'subtotal' => 50,
+            'total_amount' => 50,
+            'amount_paid' => 50,
+            'payment_method' => 'authorize.net',
+            'status' => 'confirmed',
+        ]);
+        $line = AttractionPurchase::create(['attraction_id' => $attraction->id, 'ticket_order_id' => $order->id, 'line_position' => 1, 'guest_name' => 'Order Guest', 'guest_email' => 'order@example.test', 'quantity' => 1, 'total_amount' => 20, 'amount_paid' => 20, 'payment_method' => 'authorize.net', 'status' => 'confirmed', 'purchase_date' => $this->today]);
+        EventPurchase::create(['reference_number' => 'EV' . uniqid(), 'event_id' => $event->id, 'ticket_order_id' => $order->id, 'line_position' => 2, 'location_id' => $this->location->id, 'guest_name' => 'Order Guest', 'guest_email' => 'order@example.test', 'purchase_date' => now()->addDay()->toDateString(), 'purchase_time' => '18:00', 'quantity' => 2, 'total_amount' => 30, 'amount_paid' => 30, 'payment_method' => 'authorize.net', 'payment_status' => 'paid', 'status' => 'confirmed']);
+        $payment = $this->pay(Payment::TYPE_TICKET_ORDER, $order->id, 50, 0.70);
+        $payment->update(['booking_fee_lines' => [['fee_support_id' => 1, 'fee_name' => 'Booking Fee', 'percent' => '3.50', 'amount' => 0.70, 'by_line' => ["attraction_purchase:{$line->id}" => 0.70]]]]);
+
+        $primary = $this->report();
+
+        $this->assertEquals(0.70, $primary['summary']['booking_fee']);
+        $this->assertEquals(50.70, $primary['summary']['collected']);
+        $this->assertEquals(0.70, $this->card($primary, 'Activities')['booking_fee'], 'the 3.5% fee was charged on the attraction only');
+        $this->assertEquals(20.70, $this->card($primary, 'Activities')['collected']);
+        $this->assertEquals(0.0, $this->card($primary, 'Events')['booking_fee'], 'the event had no payment fee, so Events gets none of the order fee');
+        $this->assertEquals(30.00, $this->card($primary, 'Events')['collected']);
+        $this->assertEqualsWithDelta($primary['summary']['collected'], array_sum(array_column($primary['category_cards'], 'collected')), 0.001, 'category view still adds up to Collected');
+
+        $gateway = collect($primary['categories'])->keyBy('name');
+        $this->assertEquals(20.70, $gateway['Attractions']['summary']['collected_via_gateway']);
+        $this->assertEquals(30.00, $gateway['Events']['summary']['collected_via_gateway']);
+
+        $events = $this->detail('category:Events');
+        $this->assertEquals(30.00, $events['payments'][0]['in_report_amount']);
+        $this->assertEquals(0.0, $events['payments'][0]['in_report_fee']);
+        $this->assertEquals(0.0, $events['totals']['booking_fee']);
+
+        $this->pay(Payment::TYPE_TICKET_ORDER, $order->id, 25, 0.35, status: 'refunded', reverses: $payment->id, notes: "Refund from Payment #{$payment->id} ");
+
+        $refunded = $this->report();
+        $this->assertEquals(0.35, $this->card($refunded, 'Activities')['booking_fee'], 'a refund takes the fee back from the item that paid it');
+        $this->assertEquals(0.0, $this->card($refunded, 'Events')['booking_fee']);
     }
 
     public function test_refunds_return_fee_shares_and_voided_payments_drop_out(): void
